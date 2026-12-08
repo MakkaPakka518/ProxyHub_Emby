@@ -1,5 +1,5 @@
-// VERSION: 4.1.5
-const CURRENT_VERSION = "4.1.5";
+// VERSION: 4.1.6
+const CURRENT_VERSION = "4.1.6";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -11383,6 +11383,10 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 if (value && !candidates.includes(value)) candidates.push(value);
             };
 
+            // 原始拼接保持为旧行为，不做任何路径改写；只有 target 和请求都带
+            // /emby 时，才在它前面插入一个去重候选。
+            const primary = targetBase + remainingPath + search;
+
             try {
                 const parsed = new URL(targetBase);
                 const basePath = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
@@ -11392,19 +11396,14 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 const targetBaseHasEmbyPrefix = /\/emby$/i.test(basePath);
 
                 // target 已经带 /emby，客户端又固定补了一层 /emby：先去掉请求路径开头的
-                // 一层或多层 /emby，避免拼成 /emby/emby/...。
-                // 去重版必须排第一候选，不能等双 /emby 返回 404 再回退：部分播放器
-                // 拿到 404 会直接判定失败，不会继续试下一个地址。
-                const dedupedPath = (targetBaseHasEmbyPrefix && requestAlreadyHasEmbyPrefix)
-                    ? (requestPath.replace(/^(?:\/emby)+(?=\/|$)/i, '') || '/')
-                    : requestPath;
-                const normalizedTargetBase = targetBase.replace(/\/+$/, '');
-                const primary = normalizedTargetBase + dedupedPath + search;
-                pushUnique(primary);
+                // 一层或多层 /emby，避免拼成 /emby/emby/...。原始拼接继续作为第二候选，
+                // 仅当去重版失败时才回退，兼容历史上确实依赖双层 /emby 的服。
+                if (targetBaseHasEmbyPrefix && requestAlreadyHasEmbyPrefix) {
+                    const dedupedPath = requestPath.replace(/^(?:\/emby)+(?=\/|$)/i, '') || '/';
+                    pushUnique(targetBase.replace(/\/+$/, '') + dedupedPath + search);
+                }
 
-                // 保留原样拼接作为低优先级回退，兼容极少数确实需要双 /emby 的异常部署。
-                const raw = normalizedTargetBase + requestPath + search;
-                if (raw !== primary) pushUnique(raw);
+                pushUnique(primary);
 
                 // 只有当 target 本身没有配置任何子路径时，才尝试 /emby 回退。
                 if (hasNoBasePath && !requestAlreadyHasEmbyPrefix && isLikelyMediaServerPath(requestPath)) {
@@ -11430,7 +11429,9 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                     const strippedPathname = (parsed.pathname || '/').replace(/^\/emby(?=\/|$)/i, '') || '/';
                     pushUnique(`${parsed.origin}${strippedPathname}${passthroughSearch}${parsed.hash || ''}`);
                 }
-            } catch (e) {}
+            } catch (e) {
+                pushUnique(primary);
+            }
 
             return candidates;
         }
