@@ -1,5 +1,5 @@
-// VERSION: 4.1.4
-const CURRENT_VERSION = "4.1.4";
+// VERSION: 4.1.5
+const CURRENT_VERSION = "4.1.5";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -11383,50 +11383,41 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 if (value && !candidates.includes(value)) candidates.push(value);
             };
 
-            const primary = targetBase + remainingPath + search;
-            pushUnique(primary);
-
             try {
                 const parsed = new URL(targetBase);
                 const basePath = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
                 const requestPath = remainingPath || '/';
-
-                // 只有当 target 本身没有配置任何子路径时，才尝试 /emby 回退。
-                // 如果用户已经明确把线路写成了 https://host/emby，再补一次会变成 /emby/emby/...，
-                // 这反而会把原本正确的请求打坏，所以这里必须先判断 basePath 是根路径。
                 const hasNoBasePath = (basePath === '/');
                 const requestAlreadyHasEmbyPrefix = /^\/emby(?:\/|$)/i.test(requestPath);
+                const targetBaseHasEmbyPrefix = /\/emby$/i.test(basePath);
 
+                // target 已经带 /emby，客户端又固定补了一层 /emby：先去掉请求路径开头的
+                // 一层或多层 /emby，避免拼成 /emby/emby/...。
+                // 去重版必须排第一候选，不能等双 /emby 返回 404 再回退：部分播放器
+                // 拿到 404 会直接判定失败，不会继续试下一个地址。
+                const dedupedPath = (targetBaseHasEmbyPrefix && requestAlreadyHasEmbyPrefix)
+                    ? (requestPath.replace(/^(?:\/emby)+(?=\/|$)/i, '') || '/')
+                    : requestPath;
+                const normalizedTargetBase = targetBase.replace(/\/+$/, '');
+                const primary = normalizedTargetBase + dedupedPath + search;
+                pushUnique(primary);
+
+                // 保留原样拼接作为低优先级回退，兼容极少数确实需要双 /emby 的异常部署。
+                const raw = normalizedTargetBase + requestPath + search;
+                if (raw !== primary) pushUnique(raw);
+
+                // 只有当 target 本身没有配置任何子路径时，才尝试 /emby 回退。
                 if (hasNoBasePath && !requestAlreadyHasEmbyPrefix && isLikelyMediaServerPath(requestPath)) {
                     pushUnique(`${parsed.origin}/emby${requestPath}${search}`);
                 }
 
-                // 反向回退：
-                // 某些客户端会固定把媒体/接口地址补成 /emby/...，但普通 Emby 真实入口其实在根路径。
-                // 例如 PlaybackInfo 被客户端请求成 /emby/videos/...，源站根路径部署时会 404，
-                // 这时自动再试一次去掉 /emby 前缀后的 /videos/...。
+                // 反向回退：target 是根路径，但客户端自己固定补了 /emby/Items/...
                 if (hasNoBasePath && requestAlreadyHasEmbyPrefix && isLikelyMediaServerPath(requestPath)) {
                     const strippedRequestPath = requestPath.replace(/^\/emby(?=\/|$)/i, '') || '/';
                     pushUnique(`${parsed.origin}${strippedRequestPath}${search}`);
                 }
 
                 // 兼容“绝对 URL 透传”场景。
-                // 你这次抓到的请求已经不是 /uhd/Items/...，而是：
-                // /uhd/https://v1.uhdnow.com/Items/{id}/PlaybackInfo?...
-                //
-                // 这说明客户端拿到的 PlaybackInfo 返回里已经是一个绝对地址，
-                // Worker 也确实按“绝对 URL 反代”逻辑在工作；但问题是这个绝对地址本身少了 /emby，
-                // 所以当前逻辑会老老实实去请求：
-                // https://v1.uhdnow.com/Items/{id}/PlaybackInfo
-                // 然后被源站 nginx 回 404。
-                //
-                // 这里额外补一个候选：
-                // 如果 targetBase 自己已经是完整绝对 URL，且它的 pathname 看起来像 Emby API，
-                // 但 pathname 又不是以 /emby 开头，那么自动再试一次：
-                // https://host/emby + pathname
-                //
-                // 这样不管请求来自“线路前缀模式”还是“绝对 URL 透传模式”，
-                // 只要真实上游挂在 /emby 子路径下，都能在同一节点内完成回退。
                 const targetAlreadyHasEmbyPrefix = /^\/emby(?:\/|$)/i.test(parsed.pathname || '/');
                 if (!targetAlreadyHasEmbyPrefix && isLikelyMediaServerPath(parsed.pathname || '/')) {
                     const passthroughSearch = parsed.search || search;
@@ -11434,12 +11425,6 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 }
 
                 // 对“绝对 URL 透传”同样做一次反向 /emby 去除回退。
-                // 这样如果客户端缓存/拼接出来的是 https://host/emby/videos/...，
-                // 而真实普通 Emby 在根路径 /videos/...，当前节点内也能自动修复。
-                //
-                // 注意这里仍然是“补一个低优先级候选”，不会抢在原始 /emby 路径前面。
-                // 所以 UHD/HUD 如果真实就是 /emby 子路径部署，主候选仍然会先命中；
-                // 只有主候选失败后，才会尝试去掉 /emby，避免把原本正常的 UHD 路径扰乱。
                 if (targetAlreadyHasEmbyPrefix && isLikelyMediaServerPath(parsed.pathname || '/')) {
                     const passthroughSearch = parsed.search || search;
                     const strippedPathname = (parsed.pathname || '/').replace(/^\/emby(?=\/|$)/i, '') || '/';
