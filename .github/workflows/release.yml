@@ -33,13 +33,21 @@ jobs:
               f.write(body)
           print(v['version'])
           EOF
-      - name: 创建 Release
+      - name: 创建或更新 Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOTES: ${{ github.event.inputs.notes }}
         run: |
+          set -e
           VER=$(python3 -c "import json;print(json.load(open('changelog.json'))['versions'][0]['version'])")
           if [ -n "$NOTES" ]; then printf '%s\n' "$NOTES" > body.md; fi
-          gh release create "v${VER}" \
-            --title "v${VER}" \
-            --notes-file body.md \
-            worker.js changelog.json
+          if gh release view "v${VER}" >/dev/null 2>&1; then
+            echo "Release v${VER} already exists, updating instead of failing."
+            gh release edit "v${VER}" --title "v${VER}" --notes-file body.md
+            gh release upload "v${VER}" worker.js changelog.json --clobber
+          else
+            gh release create "v${VER}" \
+              --title "v${VER}" \
+              --notes-file body.md \
+              worker.js changelog.json
+          fi
