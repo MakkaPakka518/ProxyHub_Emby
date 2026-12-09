@@ -72,20 +72,88 @@ normalizeNodeBotUrl = function normalizeNodeBotUrl(value) {
 const memoStore = new Map();
 // 同一线路 + 同一播放器记住上一次真正成功的 /emby 拼接方式，避免每个分片都先撞一次错误候选。
 const upstreamCandidatePreference = new Map();
-// fn 抛错时:若有旧值则沿用旧值(stale-on-error),否则继续抛出
-async function memoStale(key, ttlMs, fn) {
+const memoInflight = new Map();
+function memoUnitSet(key, val, ttlMs) {
+  memoStore.set(key, { val, exp: Date.now() + ttlMs, refreshing: false });
+  if (memoStore.size > 500) memoStore.delete(memoStore.keys().next().value);
+}
+// 热路径禁止同步等 D1:
+//  - 未过期: 直接返回内存值
+//  - 已过期: 先返回旧值, 后台刷新(stale-while-revalidate)
+//  - 冷 key: 合并并发请求(in-flight dedupe), 只打一次 D1
+// fn 抛错时若有旧值则继续沿用旧值(stale-on-error)。
+function memoStale(key, ttlMs, fn, ctx) {
   const now = Date.now();
   const hit = memoStore.get(key);
-  if (hit && hit.exp > now) return hit.val;
-  try {
-    const val = await fn();
-    memoStore.set(key, { val, exp: now + ttlMs });
-    if (memoStore.size > 300) memoStore.delete(memoStore.keys().next().value);
-    return val;
-  } catch (e) {
-    if (hit) { console.error('memoStale fallback:', key, e && e.message); return hit.val; }
-    throw e;
+  if (hit && hit.exp > now) return Promise.resolve(hit.val);
+  if (hit) {
+    if (!hit.refreshing) {
+      hit.refreshing = true;
+      const p = Promise.resolve().then(fn).then(val => {
+        memoUnitSet(key, val, ttlMs);
+      }).catch(e => {
+        console.error('memoStale refresh:', key, e && e.message);
+      }).finally(() => {
+        const cur = memoStore.get(key);
+        if (cur) cur.refreshing = false;
+      });
+      if (ctx && ctx.waitUntil) { try { ctx.waitUntil(p); } catch (e) {} }
+    }
+    return Promise.resolve(hit.val);
   }
+  if (memoInflight.has(key)) return memoInflight.get(key);
+  const p = Promise.resolve().then(fn).then(val => {
+    memoUnitSet(key, val, ttlMs);
+    return val;
+  }).finally(() => memoInflight.delete(key));
+  memoInflight.set(key, p);
+  return p;
+}
+// 通用超时: D1/Cache API/上游 fetch 偶发挂起时, 节点代理不能无限等。
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout:' + (label || 'op'))), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+const ROUTE_CACHE_TIMEOUT_MS = 600;
+const ROUTE_DB_TIMEOUT_MS = 1200;
+const SCHEMA_INIT_TIMEOUT_MS = 800;
+const ROUTE_TOKEN_TIMEOUT_MS = 500;
+// 路由/配置边缘缓存: 固定 key 主机, 不能带请求域名(面板预热与节点读取必须命中同一 key)。
+const ROUTE_CACHE_ORIGIN = 'https://route-cache.internal';
+const ROUTE_CACHE_TTL_SEC = 600;
+const routeStaleStore = new Map();
+function rememberRouteStale(prefix, route) {
+  if (!prefix || !route) return;
+  if (routeStaleStore.size >= 200) routeStaleStore.delete(routeStaleStore.keys().next().value);
+  routeStaleStore.set(prefix, route);
+}
+function getRouteStale(prefix) {
+  return routeStaleStore.get(prefix) || null;
+}
+async function purgeRouteCacheTop(prefix) {
+  if (!prefix || typeof caches === 'undefined' || !caches.default) return;
+  try {
+    await caches.default.delete(new Request('https://route-cache.internal/r2/' + encodeURIComponent(String(prefix)) + '.json'));
+  } catch (e) {}
+}
+// cron/定时预热: 在本 Worker 的 placement 机房把全部路由写进 Cache API,
+// 冷 isolate 首包只读 Cache API, 不再等 D1。
+async function warmAllRoutesTop(env) {
+  if (!env || !env.DB || typeof caches === 'undefined' || !caches.default) return;
+  try {
+    const { results } = await env.DB.prepare('SELECT prefix, target, mode, cache_img, custom_ip, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct, owner FROM routes').all();
+    for (const row of (results || [])) {
+      if (!row || !row.prefix) continue;
+      try {
+        await caches.default.put(new Request('https://route-cache.internal/r2/' + encodeURIComponent(String(row.prefix)) + '.json'), new Response(JSON.stringify(row), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=600' }
+        }));
+      } catch (e) {}
+    }
+  } catch (e) {}
 }
 function memoDel(...keys) { for (const k of keys) memoStore.delete(k); }
 function memoDelPrefix(prefix) { for (const k of Array.from(memoStore.keys())) { if (k.indexOf(prefix) === 0) memoStore.delete(k); } }
@@ -192,6 +260,8 @@ async function saveRouteConfig(env, data, prefix, oldRow, owner = '') {
       .bind(prefix, ...Object.values(cfg), String(owner)).run();
   }
   memoDelPrefix('route:');
+  await purgeRouteCacheTop(prefix);
+  if (oldRow && oldRow.prefix && oldRow.prefix !== prefix) await purgeRouteCacheTop(oldRow.prefix);
 }
 // 路由表及其关联表的完整初始化(三处入口共用,避免各自初始化不全却共用一个"已完成"标记)
 function ensureRoutesSchema(env) {
@@ -414,7 +484,7 @@ async function ensureUsersSchema(env) {
 // 用户列表内存缓存 15 秒(写操作后由 memoDel('panel_users') 失效);反代热路径和会话校验共用
 async function getUsersCached(env) {
   if (!env || !env.DB) return [];
-  return await memoStale('panel_users', 15000, async () => {
+  return await memoStale('panel_users', 60000, async () => {
     await ensureUsersSchema(env);
     const r = await env.DB.prepare('SELECT id, name, suffix, pass_hash, max_nodes, can_ka, enabled FROM panel_users').all();
     return r.results || [];
@@ -9471,6 +9541,10 @@ const __NORMAL_WORKER = {
         if (env.DB) {
             ctx.waitUntil(maybeSendTgGroupDaily(env));
         }
+        // 定时把全部节点路由预热到当前机房的 Cache API:冷 isolate 首包不再等 D1。
+        if (env.DB) {
+            ctx.waitUntil(warmAllRoutesTop(env));
+        }
     },
 
     async fetch(request, env, ctx) {
@@ -9713,19 +9787,113 @@ const __NORMAL_WORKER = {
 
         // ============ 反代 Token 门禁（D1 存储） ============
         // 配置存 app_config；来访记录存 proxy_hits 表（不占用 KV 免费额度）
-        async function getProxyToken(env) {
+        async function getProxyToken(env, ctx) {
             if (!env.DB) return null;
+            const cacheKey = new Request(ROUTE_CACHE_ORIGIN + '/cfg/proxy_token.json');
+            // 1) 边缘 Cache API: 冷 isolate 也能零 D1 命中
             try {
-                const row = await memoStale('proxy_token', 30000, async () => {
-                    await ensureAppConfig(env);
-                    return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
-                });
-                if (!row || !row.value) return null;
-                return JSON.parse(row.value);
+                if (typeof caches !== 'undefined' && caches.default) {
+                    const hit = await withTimeout(caches.default.match(cacheKey), ROUTE_CACHE_TIMEOUT_MS, 'token-cache');
+                    if (hit) return await hit.json();
+                }
+            } catch (e) {}
+            // 2) D1 回源: 有超时上限, 失败/超时按“未开启”处理, 绝不阻塞首包
+            try {
+                const row = await withTimeout(
+                    memoStale('proxy_token', 300000, async () => {
+                        return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
+                    }, ctx),
+                    ROUTE_TOKEN_TIMEOUT_MS, 'token-db');
+                let val = null;
+                try { if (row && row.value) val = JSON.parse(row.value); } catch (e) { val = null; }
+                try {
+                    if (typeof caches !== 'undefined' && caches.default) {
+                        const put = caches.default.put(cacheKey, new Response(JSON.stringify(val), {
+                            headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
+                        }));
+                        if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await withTimeout(put, ROUTE_CACHE_TIMEOUT_MS, 'token-cache-put');
+                    }
+                } catch (e) {}
+                return val;
             } catch (e) { return null; }
         }
         function proxyTokenPrefix(pt) {
             return (pt && pt.enabled && pt.key) ? pt.key + '/' : '';
+        }
+        // ============ 路由配置边缘缓存 ============
+        // 稳定 key: 不拼 origin / rev, 面板预热、hkg/lhr 节点、冷 isolate 必须命中同一份。
+        // 失效: 本地写入/删除后主动 delete + 600s TTL 兜底其它机房; 热路径不再查 route_rev。
+        function routeCacheRequest(prefix) {
+            return new Request(ROUTE_CACHE_ORIGIN + '/r2/' + encodeURIComponent(String(prefix)) + '.json');
+        }
+        async function purgeRouteCache(prefix, ctx) {
+            if (!prefix || typeof caches === 'undefined' || !caches.default) return;
+            try {
+                const p = caches.default.delete(routeCacheRequest(prefix));
+                if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
+            } catch (e) {}
+        }
+        const ROUTE_SELECT_COLS = 'target, mode, cache_img, custom_ip, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct, owner';
+        async function getRouteCached(env, prefix, ctx, origin, timing) {
+            const key = routeCacheRequest(prefix);
+            // 1) 边缘缓存命中: 冷 isolate 也零 D1
+            try {
+                if (typeof caches !== 'undefined' && caches.default) {
+                    const hit = await withTimeout(caches.default.match(key), ROUTE_CACHE_TIMEOUT_MS, 'route-cache');
+                    if (hit) {
+                        const cachedRoute = await hit.json();
+                        rememberRouteStale(prefix, cachedRoute);
+                        return cachedRoute;
+                    }
+                }
+            } catch (e) {}
+            // 2) D1 回源。schema 初始化移出热路径: 只有真报 "no such table" 才补建。
+            const runQuery = () => withTimeout(
+                env.DB.prepare(`SELECT ${ROUTE_SELECT_COLS} FROM routes WHERE prefix = ?`).bind(prefix).first(),
+                ROUTE_DB_TIMEOUT_MS, 'route-db');
+            let route = null;
+            try {
+                route = await runQuery();
+            } catch (e) {
+                const msg = String((e && e.message) || e);
+                if (/no such table/i.test(msg)) {
+                    try { await withTimeout(ensureRoutesSchema(env), SCHEMA_INIT_TIMEOUT_MS, 'schema'); } catch (e2) {}
+                    try {
+                        route = await runQuery();
+                    } catch (e3) {
+                        const stale = getRouteStale(prefix);
+                        if (stale) return stale;
+                        throw e3;
+                    }
+                } else {
+                    const stale = getRouteStale(prefix);
+                    if (stale) return stale;
+                    throw e;
+                }
+            }
+            if (route) {
+                rememberRouteStale(prefix, route);
+                try {
+                    if (typeof caches !== 'undefined' && caches.default) {
+                        const put = caches.default.put(key, new Response(JSON.stringify(route), {
+                            headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
+                        }));
+                        if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await withTimeout(put, ROUTE_CACHE_TIMEOUT_MS, 'route-cache-put');
+                    }
+                } catch (e) {}
+            }
+            return route;
+        }
+        async function warmRoutesCache(rows) {
+            if (!rows || !rows.length || typeof caches === 'undefined' || !caches.default) return;
+            for (const row of rows) {
+                if (!row || !row.prefix) continue;
+                try {
+                    await caches.default.put(routeCacheRequest(row.prefix), new Response(JSON.stringify(row), {
+                        headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
+                    }));
+                } catch (e) {}
+            }
         }
         async function recordProxyHit(env, request, path) {
             if (!env.DB) return;
@@ -10137,6 +10305,10 @@ const __NORMAL_WORKER = {
                     return Response.json({ success: true });
                 }
                 if (action === 'delete') {
+                    try {
+                        const { results: owned } = await env.DB.prepare('SELECT prefix FROM routes WHERE owner = ?').bind(String(id)).all();
+                        for (const r of (owned || [])) await purgeRouteCacheTop(r.prefix);
+                    } catch (e) {}
                     await env.DB.prepare('DELETE FROM routes WHERE owner = ?').bind(String(id)).run();
                     await env.DB.prepare('DELETE FROM panel_users WHERE id = ?').bind(id).run();
                     memoDel('panel_users'); memoDelPrefix('route:');
@@ -10445,6 +10617,7 @@ const __NORMAL_WORKER = {
                     await ensureAppConfig(env);
                     await env.DB.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').bind('proxy_token', JSON.stringify({ enabled, key })).run();
                     memoDel('proxy_token');
+                    try { if (typeof caches !== 'undefined' && caches.default) await caches.default.delete(new Request(ROUTE_CACHE_ORIGIN + '/cfg/proxy_token.json')); } catch (e) {}
                     return Response.json({ success: true });
                 }
                 if (data.notify !== undefined) {
@@ -11362,6 +11535,7 @@ if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
                     if (r.prefix && r.target && !r.owner) {
                         await env.DB.prepare('INSERT OR REPLACE INTO routes (prefix, target, mode, remark, last_play, icon, cache_img, sort_order, custom_ip, watch_limit, tg_bot_url, node_user, node_pass, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
                             .bind(r.prefix, r.target, r.mode || 'off', r.remark || '', r.last_play || '', r.icon || '', r.cache_img || 'on', r.sort_order || 0, r.custom_ip || '', r.watch_limit || '0', r.tg_bot_url, r.node_user || '', r.node_pass || '', r.redirect_direct === 'on' ? 'on' : 'off', r.redirect_rules || '', r.emos_id || '', r.emos_name || '', r.emos_aggregate === 'on' ? 'on' : 'off', r.strm_opt === 'on' ? 'on' : 'off', r.force_direct === 'on' ? 'on' : 'off').run();
+                        await purgeRouteCacheTop(r.prefix);
                     }
                 }
                 memoDelPrefix('route:');
@@ -11427,6 +11601,9 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                     LEFT JOIN request_stats s ON r.prefix = s.prefix AND s.date = ? ${whereSql}
                     ORDER BY r.sort_order ASC, r.prefix ASC
                 `).bind(...bindArgs).all();
+
+                // 面板打开时顺带预热路由 Cache API: 部署后第一次播放不再吃 D1 冷启动。
+                if (ctx && ctx.waitUntil) { try { ctx.waitUntil(warmRoutesCache(routes)); } catch (e) {} }
 
                 // —— v3.4.48:搜索参数 q(服务端按源站链接/域名/备注/后缀匹配;订阅用户看不到 target 也能用链接搜出节点,返回仍剥离 target 不泄露)——
                 const searchQ = (url.searchParams.get('q') || '').trim().toLowerCase();
@@ -11608,9 +11785,10 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 if (ROLE === 'user' && AUTH_USER) {
                     const r = await env.DB.prepare('DELETE FROM routes WHERE prefix = ? AND owner = ?').bind(prefix, String(AUTH_USER.id)).run();
                     memoDelPrefix('route:');
+                    await purgeRouteCacheTop(prefix);
                     return Response.json({ success: !!r && !!(r.meta && r.meta.changes > 0) });
                 }
-                await env.DB.prepare('DELETE FROM routes WHERE prefix = ?').bind(prefix).run(); memoDelPrefix('route:'); return Response.json({ success: true });
+                await env.DB.prepare('DELETE FROM routes WHERE prefix = ?').bind(prefix).run(); memoDelPrefix('route:'); await purgeRouteCacheTop(prefix); return Response.json({ success: true });
             }
             return new Response("Method not allowed", { status: 405 });
         }
@@ -12204,22 +12382,24 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
 
             try {
                 if (!env.DB) return new Response(`404: Node not found (DB not bound)`, { status: 404 });
-                // v3.5.0:路由表 schema 初始化(建表/加列)仅首次执行,后续请求直接查表/走缓存
-                await ensureRoutesSchema(env);
-                // 真用户系统:第一段是某个用户的专属后缀 → 节点前缀为「后缀/节点名」(两段),并校验用户未被停用
-                try {
-                    const _us = (await getUsersCached(env)).find(u => u.suffix === prefix);
-                    if (_us) {
-                        if (!_us.enabled) return new Response('Forbidden', { status: 403 });
-                        if (!pathParts[2]) return new Response(`Not Found`, { status: 404 });
-                        prefix = prefix + '/' + pathParts[2]; prefixSegs = 2; userOwnerId = String(_us.id);
-                    }
-                } catch (e) {}
-                // v3.5.0:节点配置内存缓存 10 秒(写操作后由 memoDelPrefix('route:') 失效),不再每次反代请求查 D1
-                route = await memoStale('route:' + prefix, 10000, async () => {
-                    const stmt = env.DB.prepare(`SELECT target, mode, cache_img, custom_ip, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct, owner FROM routes WHERE prefix = ?`);
-                    return await stmt.bind(prefix).first();
-                });
+                // schema 初始化完全移出热路径: 只有 D1 查询报 "no such table" 时才补建
+                // (getRouteCached 内处理), 冷 isolate 不再跑 27 条 DDL。
+                const tokenPromise = getProxyToken(env, ctx).catch(() => null);
+                // 先查普通节点；命中后不再做 users 全表查询（大多数播放请求走这里）。
+                route = await getRouteCached(env, prefix, ctx, proxyOrigin);
+                // 未命中才检查是否为「用户后缀/节点名」两段式节点。
+                if (!route) {
+                    try {
+                        const _users = await withTimeout(getUsersCached(env), ROUTE_DB_TIMEOUT_MS, 'users').catch(() => []);
+                        const _us = _users.find(u => u.suffix === prefix);
+                        if (_us) {
+                            if (!_us.enabled) return new Response('Forbidden', { status: 403 });
+                            if (!pathParts[2]) return new Response(`Not Found`, { status: 404 });
+                            prefix = prefix + '/' + pathParts[2]; prefixSegs = 2; userOwnerId = String(_us.id);
+                            route = await getRouteCached(env, prefix, ctx, proxyOrigin);
+                        }
+                    } catch (e) {}
+                }
                 if (!route || (prefixSegs === 2 && String(route.owner || '') !== userOwnerId)) { memoDel('route:' + prefix); return new Response(`404: Node not found`, { status: 404 }); }
 
                 currentMode = route.mode || 'off'; enableCache = (route.cache_img !== 'off');
@@ -12229,7 +12409,7 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 try { redirectRules = route.redirect_rules ? JSON.parse(route.redirect_rules) : []; if (!Array.isArray(redirectRules)) redirectRules = []; } catch (e) { redirectRules = []; }
                 matchedPrefix = prefix; remainingPath = '/' + pathParts.slice(1 + prefixSegs).join('/');
                 let tokenPrefixForNormalize = '';
-                try { const ptN = await getProxyToken(env); if (ptN && ptN.enabled && ptN.key) tokenPrefixForNormalize = ptN.key; } catch(e) {}
+                try { const ptN = await tokenPromise; if (ptN && ptN.enabled && ptN.key) tokenPrefixForNormalize = ptN.key; } catch(e) {}
                 remainingPath = normalizeRemainingPathForPlayback(remainingPath, matchedPrefix, tokenPrefixForNormalize);
                 targetUrls = route.target.split(',').map(s => s.trim()).filter(Boolean);
 
