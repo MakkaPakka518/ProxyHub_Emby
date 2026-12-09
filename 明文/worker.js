@@ -1,5 +1,5 @@
-// VERSION: 4.1.6
-const CURRENT_VERSION = "4.1.6";
+// VERSION: 4.1.7
+const CURRENT_VERSION = "4.1.7";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -70,6 +70,8 @@ normalizeNodeBotUrl = function normalizeNodeBotUrl(value) {
 //网页区域
 // ============ isolate 级内存缓存 / 一次性初始化(减少每个请求的 D1 读写) ============
 const memoStore = new Map();
+// 同一线路 + 同一播放器记住上一次真正成功的 /emby 拼接方式，避免每个分片都先撞一次错误候选。
+const upstreamCandidatePreference = new Map();
 // fn 抛错时:若有旧值则沿用旧值(stale-on-error),否则继续抛出
 async function memoStale(key, ttlMs, fn) {
   const now = Date.now();
@@ -11377,6 +11379,63 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
         //
         // 这样普通 Emby 和 HUD/UHD Emby 都可以在同一节点内完成“加 /emby”或“去 /emby”的双向回退，
         // 避免某些客户端因为固定拼接 /emby 而只在部分服务器上失效。
+        // 某些服会把错误路径统一回登录页、空响应或 HTML 错误页，HTTP 仍是 200。
+        // 旧逻辑只看 404/502/503/504，会直接把这个 200 当成成功，表现就是“能打开但播不了”。
+        function isLikelyMediaStreamPath(pathname) {
+            const value = String(pathname || '');
+            return /\/(?:videos?|audio|stream|original|transcode|live|hls|dash|playlist|segments?|subtitles?|attachments?|download)(?:\/|$)/i.test(value)
+                || /\.(?:mkv|mp4|ts|m4v|webm|flv|mov|avi|m3u8|mpd|aac|mp3|flac|m4a|ogg|opus)(?:$|[?#])/i.test(value);
+        }
+        function isBadCandidateResponse(response, requestPath, method) {
+            const status = response.status;
+            const path = String(requestPath || '/');
+            const looksMedia = isLikelyMediaStreamPath(path);
+            const looksApi = isLikelyMediaServerPath(path);
+            const looksWeb = /(?:^|\/)(?:web|index\.html|favicon\.ico|manifest\.json|serviceworker\.js)(?:\/|$|\?)/i.test(path);
+            const retryableStatus = status === 404 || status === 502 || status === 503 || status === 504
+                || ((method === 'GET' || method === 'HEAD' || /PlaybackInfo/i.test(path))
+                    && [400, 401, 403, 405, 406, 410, 500, 501].includes(status));
+            if (retryableStatus) return true;
+            if ([301, 302, 303, 307, 308].includes(status)) {
+                const location = (response.headers.get('location') || '').toLowerCase();
+                if (/\/(?:web|login|signin|index\.html)(?:\/|$|\?)/i.test(location)) return true;
+                if (location === '/' && (looksMedia || looksApi)) return true;
+            }
+            if ((status === 200 || status === 206) && !looksWeb) {
+                const contentType = (response.headers.get('content-type') || '').toLowerCase();
+                const contentLength = response.headers.get('content-length');
+                if (contentType.includes('text/html') && (looksMedia || looksApi)) return true;
+                if (contentLength === '0' && method !== 'HEAD' && (method === 'GET' || looksMedia || /PlaybackInfo/i.test(path))) return true;
+                if (contentType.includes('application/json') && looksMedia) return true;
+                if ((contentType.startsWith('video/') || contentType.startsWith('audio/') || contentType.includes('octet-stream')) && looksApi && !looksMedia) return true;
+            }
+            return false;
+        }
+        function upstreamCandidateKey(targetBase, request, remainingPath) {
+            try {
+                const parsed = new URL(targetBase);
+                const kind = isLikelyMediaStreamPath(remainingPath) ? 'media' : 'api';
+                return parsed.origin + parsed.pathname.replace(/\/+$/, '') + '|' + (request.headers.get('user-agent') || '') + '|' + kind;
+            } catch (e) { return ''; }
+        }
+        function orderUpstreamCandidates(candidates, targetBase, request, remainingPath) {
+            const key = upstreamCandidateKey(targetBase, request, remainingPath);
+            if (!key) return candidates;
+            const preferred = upstreamCandidatePreference.get(key);
+            if (!preferred) return candidates;
+            const index = candidates.indexOf(preferred);
+            if (index <= 0) return candidates;
+            const ordered = candidates.slice();
+            ordered.splice(index, 1);
+            ordered.unshift(preferred);
+            return ordered;
+        }
+        function rememberUpstreamCandidate(key, candidateUrl) {
+            if (!key) return;
+            if (upstreamCandidatePreference.size > 800) upstreamCandidatePreference.clear();
+            upstreamCandidatePreference.set(key, candidateUrl);
+        }
+
         function buildUpstreamCandidates(targetBase, remainingPath, search) {
             const candidates = [];
             const pushUnique = (value) => {
@@ -11424,10 +11483,12 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 }
 
                 // 对“绝对 URL 透传”同样做一次反向 /emby 去除回退。
+                // 但不能把 target=https://host/emby 再反推成 https://host/：
+                // 很多服根路径会返回 200 登录页，反而把真正的播放失败掩盖掉。
                 if (targetAlreadyHasEmbyPrefix && isLikelyMediaServerPath(parsed.pathname || '/')) {
                     const passthroughSearch = parsed.search || search;
                     const strippedPathname = (parsed.pathname || '/').replace(/^\/emby(?=\/|$)/i, '') || '/';
-                    pushUnique(`${parsed.origin}${strippedPathname}${passthroughSearch}${parsed.hash || ''}`);
+                    if (strippedPathname !== '/') pushUnique(`${parsed.origin}${strippedPathname}${passthroughSearch}${parsed.hash || ''}`);
                 }
             } catch (e) {
                 pushUnique(primary);
@@ -11863,7 +11924,8 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
         }
 
         for (let i = 0; i < targetUrls.length; i++) {
-            const candidateUrls = buildUpstreamCandidates(targetUrls[i], remainingPath, url.search);
+            const candidateKey = upstreamCandidateKey(targetUrls[i], request, remainingPath);
+            const candidateUrls = orderUpstreamCandidates(buildUpstreamCandidates(targetUrls[i], remainingPath, url.search), targetUrls[i], request, remainingPath);
 
             for (let j = 0; j < candidateUrls.length; j++) {
                 const targetUrlStr = candidateUrls[j];
@@ -11946,19 +12008,27 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 try {
                     const modifiedRequest = new Request(targetUrl, fetchInit); const response = await fetch(modifiedRequest);
 
-                    // 这里特意允许“同一 target 的下一候选”继续尝试。
-                    // 也就是说：如果裸路径 /Items/... 回了 404，而 /emby/Items/... 是可用的，
-                    // 就不要立刻把这条线路判死，而是优先在当前线路内部完成一次 /emby 回退重试。
-                    if ((response.status === 404 || response.status === 502 || response.status === 503 || response.status === 504) && j < candidateUrls.length - 1) {
-                        lastError = new Error(`Node ${i+1} candidate ${j+1} returned HTTP ${response.status}`);
+                    // 同一 target 的候选回退：除了 404/5xx，也识别 200 登录页、空响应、
+                    // HTML 错误页、JSON 错误流等“状态成功但内容不对”的情况；否则旧服会
+                    // 拿到一个 200 后直接停止重试，播放器仍然播不出来。
+                    const candidateFailed = isBadCandidateResponse(response, remainingPath, request.method);
+                    if (candidateFailed && j < candidateUrls.length - 1) {
+                        lastError = new Error(`Node ${i+1} candidate ${j+1} returned unusable HTTP ${response.status}`);
+                        try { await response.body?.cancel(); } catch (e) {}
                         continue;
                     }
 
                     if (response.status === 502 || response.status === 503 || response.status === 504) {
                         lastError = new Error(`Node ${i+1} returned HTTP ${response.status}`);
+                        if (candidateKey && j === candidateUrls.length - 1) upstreamCandidatePreference.delete(candidateKey);
                         continue;
                     }
 
+                    if (candidateFailed) {
+                        if (candidateKey && j === candidateUrls.length - 1) upstreamCandidatePreference.delete(candidateKey);
+                    } else if (candidateKey) {
+                        rememberUpstreamCandidate(candidateKey, targetUrlStr);
+                    }
                     finalResponse = response; finalTargetUrl = targetUrl; break;
                 } catch (err) {
                     lastError = err; continue;
