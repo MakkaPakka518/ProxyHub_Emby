@@ -1,5 +1,5 @@
-// VERSION: 4.1.10
-const CURRENT_VERSION = "4.1.10";
+// VERSION: 4.1.11
+const CURRENT_VERSION = "4.1.11";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -1089,6 +1089,7 @@ const CSS_COMMON = `
     .ds-dock-item.active{color:#fff;background:var(--primary-grad-2);box-shadow:0 4px 18px rgba(124,92,255,.4)}
     body.dark .ds-dock-item.active{background:linear-gradient(135deg,#00d4ff 0%,#3d7bff 100%);box-shadow:0 4px 20px rgba(0,213,255,.45), 0 0 26px rgba(0,213,255,.25)}
     .ds-dock-item.active svg,.ds-dock-item.active span{color:#fff;fill:#fff}
+    .ds-dock-item span{white-space:nowrap}
 
     /* ============ Toast（霓虹胶囊） ============ */
     #toast{position:fixed;top:-64px;left:50%;transform:translateX(-50%);background:rgba(13,17,28,.94);color:#fff;padding:12px 26px;border-radius:999px;font-size:14px;font-weight:600;transition:top .45s var(--ease);z-index:9999;backdrop-filter:blur(12px);text-align:center;max-width:90vw;word-wrap:break-word;box-shadow:0 8px 30px rgba(0,0,0,.4), 0 0 20px rgba(0,229,255,.1);border:1px solid rgba(0,229,255,.2);display:flex;align-items:center;gap:8px}
@@ -1324,7 +1325,7 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
 
   /* 底部 Dock:贴合安全区 */
   .ds-dock{bottom:calc(10px + env(safe-area-inset-bottom));width:calc(100% - 20px);padding:6px 4px;border-radius:22px}
-  .ds-dock-item{padding:8px 4px;font-size:10px;min-height:48px;border-radius:16px}
+  .ds-dock-item{padding:8px 2px;font-size:10px;min-height:48px;border-radius:16px}
   .ds-dock-item svg{width:19px;height:19px}
 
   .stat-pill{font-size:11.5px;padding:5px 11px}
@@ -2648,7 +2649,23 @@ function toSvg(s){
 
     <script>
         const modeNames = { 'off': '保守', 'realip_only': '严格', 'dual': '兼容', 'strict': '强力', 'emos': 'EMOS' };
-        ${getWatchState.toString()}
+        // 客户端独立实现：不能注入 getWatchState.toString()，否则混淆后会引用仅存在于 Worker 的字符串表。
+        function getWatchState(route, now = Date.now()) {
+            const limit = Number(route.watch_limit);
+            const enabled = Number.isFinite(limit) && limit > 0;
+            const state = { enabled, limit: enabled ? limit : 0, status: enabled ? 'unknown' : 'disabled', hasRecord: !!route.last_play, elapsedDays: null, remainingDays: null, percent: 0, dueAt: null };
+            const raw = String(route.last_play || '').trim().replace(' ', 'T');
+            if (!raw) return state;
+            const playedAt = Date.parse(/(?:Z|[+-]\\d{2}:?\\d{2})$/i.test(raw) ? raw : raw + '+08:00');
+            if (!Number.isFinite(playedAt) || !Number.isFinite(now) || playedAt > now) return state;
+            state.elapsedDays = (now - playedAt) / 86400000;
+            if (!enabled) return state;
+            state.remainingDays = limit - state.elapsedDays;
+            state.dueAt = playedAt + limit * 86400000;
+            state.percent = Math.min(100, Math.max(0, state.elapsedDays / limit * 100));
+            state.status = state.remainingDays <= 0 ? 'overdue' : (state.elapsedDays >= 1 && state.remainingDays <= 3 ? 'warning' : 'safe');
+            return state;
+        }
         // 客户端校验必须独立：服务端函数混淆后会引用仅存在于 Worker 的字符串表。
         function normalizeNodeBotUrl(value) {
             const raw = String(value == null ? '' : value).trim();
@@ -6239,6 +6256,10 @@ document.addEventListener('keydown', function(e){ if (e.key === 'Escape') closeT
         <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
         <span>节点</span>
     </button>
+    <button class="ds-dock-item" onclick="switchDsView('overview', this)">
+        <svg viewBox="0 0 24 24"><path d="M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z"/></svg>
+        <span>总览</span>
+    </button>
     <button class="ds-dock-item" onclick="switchDsView('speed', this)">
         <svg viewBox="0 0 24 24"><path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
         <span>测速与DNS</span>
@@ -7958,15 +7979,7 @@ window.addEventListener('pageshow', event => {
     var tpl = $('ovTpl');
     if (tpl) anchor.parentNode.insertBefore(tpl.content.cloneNode(true), anchor);
 
-    // 总览入口：桌面点顶栏标题，移动端点 RTT 延迟胶囊；不新增底栏或按钮
-    function bindOverviewEntry(el, tip){
-      if (!el) return;
-      el.style.cursor = 'pointer';
-      el.title = tip;
-      el.onclick = function(){ if (typeof window.switchDsView === 'function') window.switchDsView('overview', el); };
-    }
-    bindOverviewEntry(document.querySelector('.topbar-title'), '打开总览');
-    bindOverviewEntry(document.querySelector('.rtt-pill'), '打开总览 · 你的设备到云端边缘节点延迟');
+    // 总览入口已放到底部 Dock 的第二个按钮，不再占用顶栏标题或 RTT 胶囊。
 
     bindDemoCompare('ovDemoStage', 'ovDemoHandle', 'ovDemoVideo');
     var _switch = window.switchDsView;
