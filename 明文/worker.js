@@ -119,7 +119,7 @@ function withTimeout(promise, ms, label) {
 }
 const ROUTE_CACHE_TIMEOUT_MS = 600;
 const ROUTE_DB_TIMEOUT_MS = 1200;
-const SCHEMA_INIT_TIMEOUT_MS = 800;
+const SCHEMA_INIT_TIMEOUT_MS = 3000;
 const ROUTE_TOKEN_TIMEOUT_MS = 500;
 // 路由/配置边缘缓存: 固定 key 主机, 不能带请求域名(面板预热与节点读取必须命中同一 key)。
 const ROUTE_CACHE_ORIGIN = 'https://route-cache.internal';
@@ -134,7 +134,10 @@ function getRouteStale(prefix) {
   return routeStaleStore.get(prefix) || null;
 }
 async function purgeRouteCacheTop(prefix) {
-  if (!prefix || typeof caches === 'undefined' || !caches.default) return;
+  if (!prefix) return;
+  // 同 isolate 的兜底副本也要清掉，否则 D1 抖动时可能把已删除/改名的旧路由再吐出来。
+  routeStaleStore.delete(String(prefix));
+  if (typeof caches === 'undefined' || !caches.default) return;
   try {
     await caches.default.delete(new Request('https://route-cache.internal/r2/' + encodeURIComponent(String(prefix)) + '.json'));
   } catch (e) {}
@@ -9794,28 +9797,49 @@ const __NORMAL_WORKER = {
             try {
                 if (typeof caches !== 'undefined' && caches.default) {
                     const hit = await withTimeout(caches.default.match(cacheKey), ROUTE_CACHE_TIMEOUT_MS, 'token-cache');
-                    if (hit) return await hit.json();
+                    if (hit) {
+                        const cached = await hit.json();
+                        // 只认“已开启”的缓存；旧版本可能把 null/关闭态写进边缘缓存，不能让它继续放行。
+                        if (cached && cached.enabled && cached.key) return cached;
+                    }
                 }
             } catch (e) {}
             // 2) D1 回源: 有超时上限, 失败/超时按“未开启”处理, 绝不阻塞首包
+            let row;
             try {
-                const row = await withTimeout(
-                    memoStale('proxy_token', 300000, async () => {
-                        return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
+                row = await withTimeout(
+                    memoStale('proxy_token', 60000, async () => {
+                        try {
+                            return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
+                        } catch (e) {
+                            if (!/no such table/i.test(String((e && e.message) || e))) throw e;
+                            await ensureAppConfig(env);
+                            return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
+                        }
                     }, ctx),
                     ROUTE_TOKEN_TIMEOUT_MS, 'token-db');
-                let val = null;
-                try { if (row && row.value) val = JSON.parse(row.value); } catch (e) { val = null; }
-                try {
-                    if (typeof caches !== 'undefined' && caches.default) {
+            } catch (e) {
+                // 超时/异常时只本次放行，不把 null 写进边缘缓存；否则短暂抖动会变成 10 分钟门禁失效。
+                return null;
+            }
+            let val = null;
+            try { if (row && row.value) val = JSON.parse(row.value); } catch (e) { val = null; }
+            try {
+                if (typeof caches !== 'undefined' && caches.default) {
+                    // 只缓存“已开启”的 token 配置。把 null/关闭态写进边缘缓存会让后来开启门禁的节点
+                    // 在其他机房继续放行最多 10 分钟。
+                    if (val && val.enabled && val.key) {
                         const put = caches.default.put(cacheKey, new Response(JSON.stringify(val), {
                             headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
                         }));
                         if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await withTimeout(put, ROUTE_CACHE_TIMEOUT_MS, 'token-cache-put');
+                    } else {
+                        const del = caches.default.delete(cacheKey);
+                        if (ctx && ctx.waitUntil) ctx.waitUntil(del); else await withTimeout(del, ROUTE_CACHE_TIMEOUT_MS, 'token-cache-del');
                     }
-                } catch (e) {}
-                return val;
-            } catch (e) { return null; }
+                }
+            } catch (e) {}
+            return val;
         }
         function proxyTokenPrefix(pt) {
             return (pt && pt.enabled && pt.key) ? pt.key + '/' : '';
@@ -9847,7 +9871,7 @@ const __NORMAL_WORKER = {
                     }
                 }
             } catch (e) {}
-            // 2) D1 回源。schema 初始化移出热路径: 只有真报 "no such table" 才补建。
+            // 2) D1 回源。schema 初始化移出热路径: 只有真报缺表/缺列时才补建或补列。
             const runQuery = () => withTimeout(
                 env.DB.prepare(`SELECT ${ROUTE_SELECT_COLS} FROM routes WHERE prefix = ?`).bind(prefix).first(),
                 ROUTE_DB_TIMEOUT_MS, 'route-db');
@@ -9856,7 +9880,7 @@ const __NORMAL_WORKER = {
                 route = await runQuery();
             } catch (e) {
                 const msg = String((e && e.message) || e);
-                if (/no such table/i.test(msg)) {
+                if (/no such table|no such column|has no column/i.test(msg)) {
                     try { await withTimeout(ensureRoutesSchema(env), SCHEMA_INIT_TIMEOUT_MS, 'schema'); } catch (e2) {}
                     try {
                         route = await runQuery();
