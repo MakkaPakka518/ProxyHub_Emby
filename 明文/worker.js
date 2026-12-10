@@ -1,5 +1,5 @@
-// VERSION: 4.1.12
-const CURRENT_VERSION = "4.1.12";
+// VERSION: 4.1.13
+const CURRENT_VERSION = "4.1.13";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -1497,6 +1497,11 @@ const CSS_COMMON = `
     body.dark .search-input{background:rgba(11,18,32,.7);border-color:rgba(0,229,255,.1)}
     body.dark .search-input:focus{border-color:var(--primary-2);box-shadow:0 0 0 3px rgba(0,229,255,.1), 0 0 16px rgba(0,229,255,.12)}
     .ip-checkbox{width:18px;height:18px;cursor:pointer;accent-color:var(--primary)}
+    .liquid-switch{position:relative;width:48px;height:28px;border:0;border-radius:999px;background:var(--border-strong,#cbd5e1);padding:0;cursor:pointer;flex:0 0 auto;transition:background .18s}
+    .liquid-switch::after{content:'';position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .18s}
+    .liquid-switch[aria-checked="true"]{background:var(--primary)}
+    .liquid-switch[aria-checked="true"]::after{transform:translateX(20px)}
+    .liquid-switch:focus-visible{outline:3px solid color-mix(in srgb,var(--primary) 32%,transparent);outline-offset:2px}
     .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
 
     /* 节点页工具条 */
@@ -2619,6 +2624,17 @@ function toSvg(s){
         </div>
 
         <div id="view-settings" class="page-view">
+
+            <div class="section-head">界面与性能</div>
+            <div class="card">
+                <div style="display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap;">
+                    <div style="min-width:0;flex:1 1 220px;">
+                        <h2 style="margin:0 0 4px;font-size:16px;display:flex;align-items:center;gap:8px;">液态卡片效果</h2>
+                        <p style="margin:0;font-size:12.5px;color:var(--text-sec);line-height:1.6;">节点与模式卡片的动态流体质感。关闭后改为静态卡片，减少 GPU/CPU 占用；设置只保存在当前浏览器。</p>
+                    </div>
+                    <div id="liquidCardSwitch" class="liquid-switch" role="switch" tabindex="0" aria-checked="true" aria-label="液态卡片效果" onclick="toggleLiquidCards(this)" onkeydown="if(event.key===' '||event.key==='Enter'){event.preventDefault();toggleLiquidCards(this)}"></div>
+                </div>
+            </div>
 
             <div class="section-head">网络与状态</div>
 
@@ -7593,8 +7609,16 @@ function createShaderFlood(host, initialOptions = {}, binding = null) {
 (() => {
   const host = document.getElementById('view-nodes');
   if (!host) return;
+  const STORAGE_KEY = 'emby_proxy_liquid_cards';
+  let stored = null;
+  try { stored = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  let enabled = stored !== '0';
   let instance;
   const theme = () => document.body.classList.contains('dark') ? 'dark' : 'light';
+  function syncLiquidSwitch() {
+    const btn = document.getElementById('liquidCardSwitch');
+    if (btn) btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+  }
   const iconKeys = ['rocket', 'zap', 'palette', 'globe', 'aperture', 'clapperboard'];
   const modeIcons = [
     '<path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09"/><path d="M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"/>',
@@ -7616,6 +7640,8 @@ function createShaderFlood(host, initialOptions = {}, binding = null) {
   const nodeObserver = new MutationObserver(() => instance?.refresh());
   const themeObserver = new MutationObserver(() => instance?.update({ theme: theme() }));
   function mount() {
+    syncLiquidSwitch();
+    if (!enabled || instance) return;
     instance = createShaderFlood(host, { theme: theme() }, { cards: '.mode-card,.emby-card' });
     nodeObserver.observe(nodes, { childList: true });
     themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
@@ -7625,8 +7651,30 @@ function createShaderFlood(host, initialOptions = {}, binding = null) {
     themeObserver.disconnect();
     instance?.destroy();
     instance = null;
+    syncLiquidSwitch();
   }
+  function setLiquidCardsEnabled(on) {
+    const next = !!on;
+    if (next === enabled) { syncLiquidSwitch(); return; }
+    enabled = next;
+    try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0'); } catch (e) {}
+    if (enabled) mount(); else destroy();
+    syncLiquidSwitch();
+  }
+  window.toggleLiquidCards = function(btn) {
+    const current = btn ? btn.getAttribute('aria-checked') === 'true' : enabled;
+    setLiquidCardsEnabled(!current);
+  };
+  window.setLiquidCardsEnabled = setLiquidCardsEnabled;
+  window.isLiquidCardsEnabled = function(){ return enabled; };
   mount();
+  document.addEventListener('DOMContentLoaded', syncLiquidSwitch);
+  window.addEventListener('storage', function(event){
+    if (event.key !== STORAGE_KEY) return;
+    enabled = event.newValue !== '0';
+    if (enabled) mount(); else destroy();
+    syncLiquidSwitch();
+  });
   window.addEventListener('pagehide', destroy);
   window.addEventListener('pageshow', event => { if (event.persisted) mount(); });
 })();
