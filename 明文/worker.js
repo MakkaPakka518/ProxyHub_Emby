@@ -1,5 +1,5 @@
-// VERSION: 4.1.13
-const CURRENT_VERSION = "4.1.13";
+// VERSION: 4.1.14
+const CURRENT_VERSION = "4.1.14";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -8805,6 +8805,82 @@ window.addEventListener('pageshow', event => {
 // ==========================================
 
 // 用于向 Cloudflare 获取对应时间段的总流量 (支持北京时间今日、近7天、近30天)
+// Emby 反代域名流量：按 CF_DOMAIN 的 Host 过滤，统计整个 Zone 会混入同主域其他子域
+function normalizeCFDomain(raw) {
+    let host = String(raw || '').trim().toLowerCase();
+    host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split('/')[0].split('?')[0];
+    host = host.replace(/:\d+$/, '').replace(/^\*\./, '');
+    if (!/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) return '';
+    return host;
+}
+
+async function getCFEmbyTraffic(env, type) {
+    if (!env.CF_API_TOKEN || !env.CF_ZONE_ID) return '暂不可用';
+    const host = normalizeCFDomain(env.CF_DOMAIN);
+    if (!host) return '暂不可用';
+    try {
+        const end = new Date();
+        let start;
+        if (type === 'today') {
+            // 今日：按北京时间（UTC+8）零点切分
+            const bjStart = new Date(end.getTime() + 8 * 3600000);
+            bjStart.setUTCHours(0, 0, 0, 0);
+            start = new Date(bjStart.getTime() - 8 * 3600000);
+        } else {
+            // 近 7/30 天：滚动窗口，不按自然日截断
+            const days = Number(type);
+            if (!Number.isFinite(days) || days <= 0) return '暂不可用';
+            start = new Date(end.getTime() - days * 24 * 3600000);
+        }
+
+        const headers = { 'Authorization': `Bearer ${env.CF_API_TOKEN}`, 'Content-Type': 'application/json' };
+        const hosts = [host, host + ':443'];
+        const queryHost = async (requestHost) => {
+            const graphqlQuery = {
+                query: `query {
+                  viewer {
+                    zones(filter: {zoneTag: "${env.CF_ZONE_ID}"}) {
+                      httpRequestsAdaptiveGroups(
+                        limit: 1,
+                        filter: {
+                          clientRequestHTTPHost: "${requestHost}",
+                          datetime_geq: "${start.toISOString()}",
+                          datetime_leq: "${end.toISOString()}"
+                        }
+                      ) {
+                        sum { edgeResponseBytes }
+                      }
+                    }
+                  }
+                }`
+            };
+            const cfRes = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+                method: 'POST', headers, body: JSON.stringify(graphqlQuery)
+            });
+            if (!cfRes.ok) return null;
+            const cfData = await cfRes.json();
+            if (cfData.errors && cfData.errors.length) return null;
+            const groups = cfData?.data?.viewer?.zones?.[0]?.httpRequestsAdaptiveGroups;
+            if (!Array.isArray(groups)) return null;
+            return groups.reduce((sum, g) => sum + (Number(g?.sum?.edgeResponseBytes) || 0), 0);
+        };
+
+        // CF 的 clientRequestHTTPHost 可能带 :443，两路同时查再相加
+        const [bareBytes, portBytes] = await Promise.all(hosts.map(queryHost));
+        if (bareBytes === null || portBytes === null) return '暂不可用';
+
+        const totalBytes = bareBytes + portBytes;
+        if (totalBytes === 0) return '0 B';
+        if (totalBytes >= 1099511627776) return (totalBytes / 1099511627776).toFixed(2) + ' TB';
+        if (totalBytes >= 1073741824) return (totalBytes / 1073741824).toFixed(2) + ' GB';
+        if (totalBytes >= 1048576) return (totalBytes / 1048576).toFixed(2) + ' MB';
+        if (totalBytes >= 1024) return (totalBytes / 1024).toFixed(2) + ' KB';
+        return totalBytes + ' B';
+    } catch (e) {
+        return '暂不可用';
+    }
+}
+
 async function getCFTraffic(env, type) {
     if (!env.CF_API_TOKEN || !env.CF_ZONE_ID) return "缺少变量";
     try {
@@ -9065,9 +9141,9 @@ async function sendTgStats(env, chatId) {
 
         // 获取多时间维度流量
         const [trafficToday, traffic7d, traffic30d] = await Promise.all([
-            getCFTraffic(env, 'today'),
-            getCFTraffic(env, 7),
-            getCFTraffic(env, 30)
+            getCFEmbyTraffic(env, 'today'),
+            getCFEmbyTraffic(env, 7),
+            getCFEmbyTraffic(env, 30)
         ]);
 
         // ================= 新增：获取今日流量消耗 TOP 1 节点 =================
@@ -9153,7 +9229,7 @@ async function sendTgStats(env, chatId) {
             `今日总播放次数: ${totalStr} 次\n` +
             `最多访问地区: ${regionStr}\n` +
             `最喜欢的EMBY: ${nodeStr}\n\n` +
-            `实际流量消耗:\n` +
+            `Emby 域名流量:\n` +
             `当天内: ${trafficToday}\n` +
             `七天内: ${traffic7d}\n` +
             `30天内: ${traffic30d}\n\n` +

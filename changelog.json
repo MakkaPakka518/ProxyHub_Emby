@@ -1,6 +1,17 @@
 {
   "versions": [
     {
+      "version": "4.1.14",
+      "date": "2026-12-11",
+      "title": "TG 日报按 Emby 域名统计流量",
+      "items": [
+        "TG 日报「实际流量消耗」改为「Emby 域名流量」，只统计 CF_DOMAIN 对应的 Emby 反代域名，不再按整个 Cloudflare Zone 汇总。",
+        "今日、近 7 天、近 30 天统一改用 httpRequestsAdaptiveGroups，按 clientRequestHTTPHost 过滤并累加 sum.edgeResponseBytes。",
+        "同时匹配「域名」和「域名:443」两路查询再相加，避免只查不带端口时漏掉大部分流量；今日从 UTC+8 零点算，7/30 天按滚动窗口。",
+        "查询失败显示「暂不可用」，不回退到全站流量；播放次数、节点排行和网页面板统计保持不变。"
+      ]
+    },
+    {
       "version": "4.1.13",
       "date": "2026-12-10",
       "title": "液态卡片效果支持关闭",
