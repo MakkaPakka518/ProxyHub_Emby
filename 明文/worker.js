@@ -1,5 +1,5 @@
-// VERSION: 4.1.11
-const CURRENT_VERSION = "4.1.11";
+// VERSION: 4.1.12
+const CURRENT_VERSION = "4.1.12";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -493,6 +493,481 @@ async function getUsersCached(env) {
     return r.results || [];
   });
 }
+// ============ Emby 子用户（独立账号，播放器登录用） ============
+// 与面板用户完全分离：emby_subusers 独立表、独立密码，不碰 panel_users。
+// 子用户只拥有自己的观看状态（emby_watch），上游仍共用节点配置的 Emby 账号。
+const SUB_TOKEN_TTL_MS = 30 * 86400000;
+const SUB_PROGRESS_STEP_MS = 30000;
+const SUB_UPSTREAM_TTL_MS = 6 * 3600000;
+let subSchemaReady = false;
+const subProgressWrites = new Map();
+const subUpstreamCache = new Map();
+
+async function ensureSubSchema(env) {
+  if (subSchemaReady || !env || !env.DB) return;
+  await env.DB.exec(`CREATE TABLE IF NOT EXISTS emby_subusers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT DEFAULT '', username TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL, enabled INTEGER DEFAULT 1, note TEXT DEFAULT '', node_prefix TEXT NOT NULL DEFAULT '', node_prefixes TEXT NOT NULL DEFAULT '[]', created_at TEXT DEFAULT CURRENT_TIMESTAMP, last_login TEXT DEFAULT '')`);
+  try {
+    const cols = await env.DB.prepare('PRAGMA table_info(emby_subusers)').all();
+    const names = (cols.results || []).map(c => String(c.name));
+    if (!names.includes('node_prefix')) await env.DB.exec("ALTER TABLE emby_subusers ADD COLUMN node_prefix TEXT NOT NULL DEFAULT ''");
+    if (!names.includes('node_prefixes')) await env.DB.exec("ALTER TABLE emby_subusers ADD COLUMN node_prefixes TEXT NOT NULL DEFAULT '[]'");
+    const oldRows = await env.DB.prepare("SELECT id, node_prefix FROM emby_subusers WHERE IFNULL(node_prefix, '') <> '' AND (node_prefixes IS NULL OR node_prefixes = '' OR node_prefixes = '[]')").all();
+    for (const r of (oldRows.results || [])) {
+      await env.DB.prepare('UPDATE emby_subusers SET node_prefixes = ? WHERE id = ?').bind(JSON.stringify([String(r.node_prefix)]), r.id).run();
+    }
+  } catch (e) {}
+  await env.DB.exec(`CREATE TABLE IF NOT EXISTS emby_tokens (token_hash TEXT PRIMARY KEY, prefix TEXT NOT NULL, subuser_id INTEGER NOT NULL, virtual_user_id TEXT NOT NULL, upstream_token TEXT NOT NULL, upstream_user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+  await env.DB.exec(`CREATE TABLE IF NOT EXISTS emby_watch (prefix TEXT NOT NULL, group_key TEXT NOT NULL, item_id TEXT NOT NULL, kind TEXT DEFAULT 'progress', title TEXT DEFAULT '', position_ticks INTEGER DEFAULT 0, runtime_ticks INTEGER DEFAULT 0, played INTEGER DEFAULT 0, series_id TEXT DEFAULT '', season_id TEXT DEFAULT '', series_name TEXT DEFAULT '', type TEXT DEFAULT '', index_number INTEGER, parent_index_number INTEGER, updated_at INTEGER DEFAULT 0, PRIMARY KEY (prefix, group_key, item_id))`);
+  await env.DB.exec(`CREATE INDEX IF NOT EXISTS idx_emby_watch_group ON emby_watch(prefix, group_key, updated_at)`);
+  subSchemaReady = true;
+}
+
+function subRandomHex(n) {
+  const a = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(a).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function subMakePasswordHash(password) {
+  const salt = subRandomHex(16);
+  const key = await crypto.subtle.importKey('raw', _te.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: _te.encode(salt), iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return 'pbkdf2$100000$' + salt + '$' + Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function subVerifyPassword(password, stored) {
+  const raw = String(stored || '');
+  if (!raw.startsWith('pbkdf2$')) return false;
+  const parts = raw.split('$');
+  if (parts.length !== 4) return false;
+  const iterations = parseInt(parts[1], 10) || 0;
+  if (iterations < 1000 || iterations > 500000) return false;
+  try {
+    const key = await crypto.subtle.importKey('raw', _te.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: _te.encode(parts[2]), iterations, hash: 'SHA-256' }, key, 256);
+    const got = Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+    return timingSafeEq(got, parts[3]);
+  } catch (e) { return false; }
+}
+function subExtractToken(request, url) {
+  const h = request.headers;
+  const direct = h.get('x-emby-token') || h.get('x-mediabrowser-token');
+  if (direct) return String(direct).trim();
+  const auth = h.get('x-emby-authorization') || h.get('authorization') || '';
+  let m = String(auth).match(/Bearer\s+([^\s,]+)/i);
+  if (m) return m[1];
+  m = String(auth).match(/(?:Token|X-Emby-Token)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^,\s]+))/i);
+  if (m) return m[1] || m[2] || m[3];
+  for (const [k, v] of url.searchParams) {
+    if (['api_key', 'x-emby-token', 'x-mediabrowser-token', 'access_token', 'token'].includes(String(k).toLowerCase()) && v) return String(v).trim();
+  }
+  return '';
+}
+async function subTokenHash(token) { return await sha256Hex('emby-sub-token:' + String(token || '')); }
+async function subVirtualUserId(userId) { return (await sha256Hex('emby-sub-user:' + String(userId || ''))).slice(0, 32); }
+function subGroupKey(userId) { return 's:' + String(userId || ''); }
+function subNodeList(row) {
+  let list = [];
+  try {
+    const parsed = JSON.parse(String((row && row.node_prefixes) || '[]'));
+    if (Array.isArray(parsed)) list = parsed;
+  } catch (e) {}
+  if (!list.length && row && row.node_prefix) list = [row.node_prefix];
+  return Array.from(new Set(list.map(x => String(x || '').trim()).filter(Boolean)));
+}
+function subRewriteUserIdInPath(path, virtualId, realId) {
+  if (!virtualId || !realId) return path;
+  return String(path || '').split('/').map(seg => seg === virtualId ? realId : seg).join('/');
+}
+function subApplyAuthToHeaders(headers, auth) {
+  if (!auth) return;
+  const rep = (v) => String(v).split(auth.token).join(auth.realToken).split(auth.virtualUserId).join(auth.realUserId);
+  for (const name of ['x-emby-token', 'x-mediabrowser-token', 'x-emby-authorization', 'authorization', 'x-emby-userid', 'x-mediabrowser-userid']) {
+    const v = headers.get(name);
+    if (v) headers.set(name, rep(v));
+  }
+  const cookie = headers.get('cookie');
+  if (cookie && cookie.includes(auth.token)) headers.set('cookie', rep(cookie));
+  if (!headers.get('x-emby-token')) headers.set('x-emby-token', auth.realToken);
+}
+async function resolveSubAuth(env, request, url, prefix) {
+  const token = subExtractToken(request, url);
+  if (!token || token.indexOf('vsub_') !== 0) return null;
+  await ensureSubSchema(env);
+  const row = await env.DB.prepare('SELECT * FROM emby_tokens WHERE token_hash = ?').bind(await subTokenHash(token)).first();
+  if (!row || String(row.prefix) !== String(prefix) || Number(row.expires_at) < Date.now()) return null;
+  const u = await env.DB.prepare('SELECT id, name, username, enabled, node_prefix, node_prefixes FROM emby_subusers WHERE id = ?').bind(row.subuser_id).first();
+  if (!u || !u.enabled) return null;
+  if (!subNodeList(u).includes(String(prefix))) return null;
+  return { token, row, user: u, group: subGroupKey(u.id), realToken: String(row.upstream_token), realUserId: String(row.upstream_user_id), virtualUserId: String(row.virtual_user_id) };
+}
+function subAuthHeader(token) {
+  const parts = [];
+  if (token) parts.push('Token="' + String(token).replace(/"/g, '') + '"');
+  parts.push('Client="CFProxy"');
+  parts.push('Device="Server"');
+  parts.push('DeviceId="cf-sub-' + String(CURRENT_VERSION).replace(/[^a-zA-Z0-9._-]/g, '') + '"');
+  parts.push('Version="' + String(CURRENT_VERSION).replace(/"/g, '') + '"');
+  return { 'X-Emby-Authorization': 'MediaBrowser ' + parts.join(', ') };
+}
+function subApiCandidates(target, apiPath) {
+  const base = String(target || '').split(',')[0].trim().replace(/\/+$/, '');
+  if (!base) return [];
+  const out = [base + apiPath];
+  try {
+    const u = new URL(base);
+    const p = u.pathname.replace(/\/+$/, '');
+    if (/\/emby$/i.test(p)) out.push(u.origin + p.replace(/\/emby$/i, '') + apiPath);
+    else out.push(u.origin + p + '/emby' + apiPath);
+  } catch (e) {}
+  return Array.from(new Set(out));
+}
+async function subUpstreamFetch(route, apiPath, token, init) {
+  let last = null;
+  for (const u of subApiCandidates(route && route.target, apiPath)) {
+    try {
+      const headers = new Headers((init && init.headers) || {});
+      if (token) {
+        headers.set('X-Emby-Token', token);
+        headers.set('X-MediaBrowser-Token', token);
+        const ah = subAuthHeader(token)['X-Emby-Authorization'];
+        headers.set('X-Emby-Authorization', ah);
+      } else {
+        const ah = subAuthHeader('')['X-Emby-Authorization'];
+        headers.set('X-Emby-Authorization', ah);
+      }
+      headers.set('User-Agent', 'CFProxy/' + CURRENT_VERSION);
+      const r = await fetch(u, Object.assign({}, init || {}, { headers, signal: AbortSignal.timeout(20000) }));
+      if (r.ok) return r;
+      last = r;
+    } catch (e) { last = e; }
+  }
+  if (last instanceof Response) return last;
+  throw new Error('上游请求失败：' + String((last && last.message) || last || 'unknown'));
+}
+async function subFetchJson(route, apiPath, token, init) {
+  const r = await subUpstreamFetch(route, apiPath, token, init);
+  const text = await r.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) {}
+  return { status: r.status, ok: r.ok, data, text };
+}
+async function subResolveUpstream(env, route) {
+  const key = String((route && route.prefix) || '');
+  const cached = subUpstreamCache.get(key);
+  if (cached && Date.now() - cached.ts < SUB_UPSTREAM_TTL_MS) return cached;
+  let token = String((route && route.ka_token) || '').trim();
+  let user = null;
+  let authResult = null;
+  if (!token && route && route.node_user) {
+    const r = await subFetchJson(route, '/Users/AuthenticateByName', '', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'CFProxy/' + CURRENT_VERSION },
+      body: JSON.stringify({ Username: String(route.node_user), Pw: String(route.node_pass || '') }),
+    });
+    if (!r.ok || !r.data || !r.data.AccessToken) throw new Error('上游账号登录失败 HTTP ' + r.status);
+    token = String(r.data.AccessToken);
+    authResult = r.data;
+    user = r.data.User || null;
+  }
+  if (!token) throw new Error('节点未配置上游账号密码或 API Key');
+  let userId = user && user.Id ? String(user.Id) : '';
+  if (!userId) {
+    for (const p of ['/Users/Me', '/Users']) {
+      try {
+        const r = await subFetchJson(route, p, token);
+        if (!r.ok || !r.data) continue;
+        if (Array.isArray(r.data)) {
+          const hit = r.data.find(x => x && x.Id);
+          if (hit) { user = hit; userId = String(hit.Id); break; }
+        } else if (r.data.Id) {
+          user = r.data; userId = String(r.data.Id); break;
+        }
+      } catch (e) {}
+    }
+  }
+  if (!userId) throw new Error('无法获取上游 Emby 用户 ID');
+  const out = { token, userId, user: user || { Id: userId, Name: '' }, authResult, target: String(route && route.target || ''), ts: Date.now() };
+  subUpstreamCache.set(key, out);
+  return out;
+}
+async function subHandleLogin(env, request, route, prefix, url) {
+  let body = {};
+  try { body = await request.clone().json(); } catch (e) {}
+  const username = String(body.Username || body.username || body.UserName || url.searchParams.get('Username') || url.searchParams.get('username') || '').trim();
+  const password = String(body.Pw || body.PW || body.Password || body.password || url.searchParams.get('Pw') || url.searchParams.get('Password') || '');
+  if (!username) return null;
+  await ensureSubSchema(env);
+  const child = await env.DB.prepare('SELECT * FROM emby_subusers WHERE LOWER(username) = LOWER(?)').bind(username).first();
+  if (!child) return null; // 原站真实账号继续走原有透传逻辑
+  const fail = (msg, status) => new Response(JSON.stringify({ error: msg }), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+  if (!child.enabled) return fail('该子用户已停用', 403);
+  if (!subNodeList(child).includes(String(prefix))) return fail('该子用户不属于当前节点', 403);
+  if (!(await subVerifyPassword(password, child.pass_hash))) return fail('Invalid username or password', 401);
+  let upstream;
+  try { upstream = await subResolveUpstream(env, route); }
+  catch (e) { return fail('上游账号不可用：' + String((e && e.message) || e), 502); }
+  const virtualUserId = await subVirtualUserId(child.id);
+  const virtualToken = 'vsub_' + subRandomHex(24);
+  await ensureSubSchema(env);
+  await env.DB.prepare('INSERT OR REPLACE INTO emby_tokens (token_hash, prefix, subuser_id, virtual_user_id, upstream_token, upstream_user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(await subTokenHash(virtualToken), prefix, String(child.id), virtualUserId, upstream.token, upstream.userId, Date.now() + SUB_TOKEN_TTL_MS, Date.now()).run();
+  let out = upstream.authResult ? JSON.parse(JSON.stringify(upstream.authResult)) : { AccessToken: upstream.token, ServerId: '', User: upstream.user || { Id: upstream.userId } };
+  out.AccessToken = virtualToken;
+  out.User = Object.assign({}, out.User || upstream.user || { Id: upstream.userId }, { Id: virtualUserId, Name: child.name || child.username || username });
+  out.User.Policy = Object.assign({}, out.User.Policy || {}, { IsAdministrator: false });
+  if (out.SessionInfo && typeof out.SessionInfo === 'object') {
+    out.SessionInfo.UserId = virtualUserId;
+    out.SessionInfo.UserName = child.name || child.username || username;
+  }
+  try { await env.DB.prepare("UPDATE emby_subusers SET last_login = datetime('now', '+8 hours') WHERE id = ?").bind(child.id).run(); } catch (e) {}
+  const text = JSON.stringify(out).split(upstream.token).join(virtualToken).split(upstream.userId).join(virtualUserId);
+  return new Response(text, { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+}
+async function subSaveWatch(env, prefix, group, rec) {
+  await ensureSubSchema(env);
+  const now = Date.now();
+  const kind = String(rec.kind || 'progress');
+  const played = rec.played === undefined ? (kind === 'stop' ? 0 : 0) : (rec.played ? 1 : 0);
+  await env.DB.prepare(`INSERT INTO emby_watch (prefix, group_key, item_id, kind, title, position_ticks, runtime_ticks, played, series_id, season_id, series_name, type, index_number, parent_index_number, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(prefix, group_key, item_id) DO UPDATE SET
+      kind = excluded.kind,
+      title = COALESCE(NULLIF(excluded.title, ''), emby_watch.title),
+      position_ticks = CASE WHEN excluded.kind = 'playing' AND emby_watch.position_ticks > 0 THEN emby_watch.position_ticks ELSE excluded.position_ticks END,
+      runtime_ticks = COALESCE(NULLIF(excluded.runtime_ticks, 0), emby_watch.runtime_ticks),
+      played = excluded.played,
+      series_id = COALESCE(NULLIF(excluded.series_id, ''), emby_watch.series_id),
+      season_id = COALESCE(NULLIF(excluded.season_id, ''), emby_watch.season_id),
+      series_name = COALESCE(NULLIF(excluded.series_name, ''), emby_watch.series_name),
+      type = COALESCE(NULLIF(excluded.type, ''), emby_watch.type),
+      index_number = COALESCE(excluded.index_number, emby_watch.index_number),
+      parent_index_number = COALESCE(excluded.parent_index_number, emby_watch.parent_index_number),
+      updated_at = excluded.updated_at`)
+    .bind(prefix, group, String(rec.item_id || ''), kind, String(rec.title || ''), Math.max(0, parseInt(rec.position_ticks, 10) || 0), Math.max(0, parseInt(rec.runtime_ticks, 10) || 0), played,
+      String(rec.series_id || ''), String(rec.season_id || ''), String(rec.series_name || ''), String(rec.type || ''),
+      Number.isFinite(parseInt(rec.index_number, 10)) ? parseInt(rec.index_number, 10) : null,
+      Number.isFinite(parseInt(rec.parent_index_number, 10)) ? parseInt(rec.parent_index_number, 10) : null, now).run();
+}
+async function subRecordWatch(env, request, prefix, group, remainingPath) {
+  if (!env || !env.DB || request.method !== 'POST' || !/\/Sessions\/Playing/i.test(String(remainingPath))) return;
+  let body;
+  try { body = await request.clone().json(); } catch (e) { return; }
+  const itemId = String(body.ItemId || body.ItemID || '');
+  if (!itemId) return;
+  const isStopped = /\/Sessions\/Playing\/Stopped\/?$/i.test(String(remainingPath));
+  const isProgress = /\/Sessions\/Playing\/Progress/i.test(String(remainingPath));
+  if (isProgress && body.IsPaused) return;
+  const key = prefix + '|' + group + '|' + itemId;
+  if (isProgress && !isStopped) {
+    const last = subProgressWrites.get(key) || 0;
+    if (Date.now() - last < SUB_PROGRESS_STEP_MS) return;
+    subProgressWrites.set(key, Date.now());
+    if (subProgressWrites.size > 2000) {
+      const cutoff = Date.now() - 10 * 60 * 1000;
+      for (const [k, ts] of subProgressWrites) if (ts < cutoff) subProgressWrites.delete(k);
+    }
+  }
+  const runtime = Math.max(0, parseInt(body.RunTimeTicks, 10) || 0);
+  let pos = Math.max(0, parseInt(body.PositionTicks, 10) || 0);
+  let played = 0;
+  if (isStopped) {
+    played = runtime > 0 && pos / runtime >= 0.9 ? 1 : 0;
+    if (played) pos = 0;
+  }
+  await subSaveWatch(env, prefix, group, {
+    item_id: itemId, kind: isStopped ? 'stop' : (isProgress ? 'progress' : 'playing'),
+    title: body.ItemName || body.Name || '', position_ticks: pos, runtime_ticks: runtime, played,
+    series_id: body.SeriesId || '', season_id: body.SeasonId || '', series_name: body.SeriesName || '',
+    type: body.Type || '', index_number: body.IndexNumber, parent_index_number: body.ParentIndexNumber,
+  });
+}
+async function subWatchRows(env, prefix, group) {
+  await ensureSubSchema(env);
+  const r = await env.DB.prepare('SELECT * FROM emby_watch WHERE prefix = ? AND group_key = ?').bind(prefix, group).all();
+  return r.results || [];
+}
+function subOverlayUserDataObj(ud, rec) {
+  if (!ud || typeof ud !== 'object') return;
+  if (!rec) {
+    ud.PlaybackPositionTicks = 0;
+    ud.Played = false;
+    ud.IsFavorite = false;
+    ud.PlayedPercentage = 0;
+    ud.PlayCount = 0;
+    ud.LastPlayedDate = null;
+    ud.UnplayedItemCount = 0;
+    if ('ResumePositionTicks' in ud) ud.ResumePositionTicks = 0;
+    return;
+  }
+  const ticks = Math.max(0, parseInt(rec.position_ticks, 10) || 0);
+  const runtime = Math.max(0, parseInt(rec.runtime_ticks, 10) || 0);
+  const played = !!Number(rec.played);
+  const pos = played ? 0 : ticks;
+  ud.PlaybackPositionTicks = pos;
+  ud.Played = played;
+  ud.IsFavorite = false;
+  ud.PlayCount = 0;
+  ud.LastPlayedDate = null;
+  ud.UnplayedItemCount = 0;
+  if ('ResumePositionTicks' in ud) ud.ResumePositionTicks = pos;
+  ud.PlayedPercentage = played ? 100 : (runtime > 0 ? Math.min(100, Math.round((pos / runtime) * 100)) : 0);
+}
+function subOverlayItem(item, rec) {
+  if (!item || typeof item !== 'object') return;
+  if (!item.UserData || typeof item.UserData !== 'object') item.UserData = {};
+  subOverlayUserDataObj(item.UserData, rec);
+}
+function subApplyOverlayToJson(data, recMap) {
+  const walk = (v, depth) => {
+    if (!v || typeof v !== 'object' || depth > 12) return;
+    if (Array.isArray(v)) { v.forEach(x => walk(x, depth + 1)); return; }
+    if (v.Id && v.UserData && typeof v.UserData === 'object') subOverlayItem(v, recMap.get(String(v.Id)) || null);
+    if (v.ItemId && v.UserData && typeof v.UserData === 'object' && !v.Id) subOverlayItem(v, recMap.get(String(v.ItemId)) || null);
+    for (const k of Object.keys(v)) {
+      if (k === 'UserData') continue;
+      walk(v[k], depth + 1);
+    }
+  };
+  walk(data, 0);
+}
+function subListItemForClient(item, rec) {
+  const copy = JSON.parse(JSON.stringify(item || {}));
+  subOverlayItem(copy, rec || null);
+  if (rec && rec.runtime_ticks && !copy.RunTimeTicks) copy.RunTimeTicks = parseInt(rec.runtime_ticks, 10) || 0;
+  return copy;
+}
+const SUB_LIST_FIELDS = 'RunTimeTicks,SeriesInfo,PrimaryImageAspectRatio,ImageTags,ParentId,IndexNumber,ParentIndexNumber,SeriesId,SeasonId,SeriesName,SeasonName,Type,IsFolder,MediaSources,MediaStreams,Overview,Genres,ProductionYear,OfficialRating,CommunityRating,Path,Container';
+async function subFetchItemsByIds(env, route, upstream, ids) {
+  const unique = Array.from(new Set((ids || []).map(String).filter(Boolean)));
+  const out = new Map();
+  if (!unique.length) return out;
+  for (let i = 0; i < unique.length; i += 40) {
+    const chunk = unique.slice(i, i + 40);
+    const params = new URLSearchParams({ Ids: chunk.join(','), Fields: SUB_LIST_FIELDS, EnableImageTypes: 'Primary,Backdrop,Thumb', ImageTypeLimit: '3', Limit: String(chunk.length), Recursive: 'true' });
+    try {
+      const r = await subFetchJson(route, `/Users/${encodeURIComponent(upstream.userId)}/Items?${params}`, upstream.token);
+      for (const item of (r.data && Array.isArray(r.data.Items) ? r.data.Items : [])) if (item && item.Id) out.set(String(item.Id), item);
+    } catch (e) {}
+  }
+  return out;
+}
+function subQueryInt(url, name, fallback, max) {
+  const n = parseInt(url.searchParams.get(name), 10);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(n, max || 1000);
+}
+async function subBuildResume(env, route, upstream, prefix, group, url) {
+  const rows = (await subWatchRows(env, prefix, group)).filter(r => !Number(r.played) && Number(r.position_ticks) > 0).sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
+  const start = subQueryInt(url, 'StartIndex', 0, 100000);
+  const limit = subQueryInt(url, 'Limit', 12, 200);
+  const totalKeys = new Set(rows.map(r => r.series_id ? 's:' + r.series_id : 'i:' + r.item_id));
+  const candidates = rows.slice(start, Math.min(rows.length, start + Math.max(limit * 4, 60)));
+  const meta = await subFetchItemsByIds(env, route, upstream, candidates.map(r => r.item_id));
+  const items = [];
+  const seen = new Set();
+  for (const rec of candidates) {
+    const item = meta.get(String(rec.item_id));
+    if (!item) continue;
+    const key = rec.series_id ? 's:' + rec.series_id : (item.SeriesId ? 's:' + item.SeriesId : 'i:' + rec.item_id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push(subListItemForClient(item, rec));
+    if (items.length >= limit) break;
+  }
+  return { Items: items, TotalRecordCount: totalKeys.size, StartIndex: start };
+}
+async function subBuildPlayed(env, route, upstream, prefix, group, url) {
+  const rows = (await subWatchRows(env, prefix, group)).filter(r => Number(r.played)).sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
+  const start = subQueryInt(url, 'StartIndex', 0, 100000);
+  const limit = subQueryInt(url, 'Limit', 12, 200);
+  const page = rows.slice(start, start + limit);
+  const meta = await subFetchItemsByIds(env, route, upstream, page.map(r => r.item_id));
+  const items = [];
+  for (const rec of page) {
+    const item = meta.get(String(rec.item_id));
+    if (item) items.push(subListItemForClient(item, rec));
+  }
+  return { Items: items, TotalRecordCount: rows.length, StartIndex: start };
+}
+async function subFetchSeriesEpisodes(route, upstream, seriesId) {
+  const params = new URLSearchParams({ UserId: upstream.userId, Limit: '500', Fields: SUB_LIST_FIELDS, SortBy: 'ParentIndexNumber,IndexNumber', SortOrder: 'Ascending' });
+  const r = await subFetchJson(route, `/Shows/${encodeURIComponent(seriesId)}/Episodes?${params}`, upstream.token);
+  return r.data && Array.isArray(r.data.Items) ? r.data.Items : [];
+}
+function subEpisodeRank(item) {
+  return (parseInt(item && item.ParentIndexNumber, 10) || 0) * 100000 + (parseInt(item && item.IndexNumber, 10) || 0);
+}
+async function subBuildNextUp(env, route, upstream, prefix, group, url) {
+  const all = (await subWatchRows(env, prefix, group)).filter(r => Number(r.played) || Number(r.position_ticks) > 0);
+  const meta = await subFetchItemsByIds(env, route, upstream, all.map(r => r.item_id));
+  const bySeries = new Map();
+  for (const rec of all) {
+    const item = meta.get(String(rec.item_id));
+    const seriesId = String(rec.series_id || (item && item.SeriesId) || '');
+    if (!seriesId) continue;
+    const season = parseInt(rec.parent_index_number, 10) || parseInt(item && item.ParentIndexNumber, 10) || 0;
+    const ep = parseInt(rec.index_number, 10) || parseInt(item && item.IndexNumber, 10) || 0;
+    const rank = season * 100000 + ep;
+    const time = Number(rec.updated_at) || 0;
+    const prev = bySeries.get(seriesId);
+    if (!prev || rank > prev.rank || (rank === prev.rank && time > prev.time)) bySeries.set(seriesId, { seriesId, rec, rank, time });
+  }
+  const filterSeries = String(url.searchParams.get('SeriesId') || '').trim();
+  let list = Array.from(bySeries.values()).sort((a, b) => b.time - a.time);
+  if (filterSeries) list = list.filter(x => x.seriesId === filterSeries);
+  const start = subQueryInt(url, 'StartIndex', 0, 100000);
+  const limit = subQueryInt(url, 'Limit', 12, 200);
+  const playedIds = new Set(all.filter(r => Number(r.played)).map(r => String(r.item_id)));
+  const results = [];
+  for (const entry of list.slice(0, Math.max(limit + start, 20))) {
+    let episodes;
+    try { episodes = await subFetchSeriesEpisodes(route, upstream, entry.seriesId); } catch (e) { continue; }
+    const sorted = episodes.filter(e => e && e.Id).slice().sort((a, b) => subEpisodeRank(a) - subEpisodeRank(b));
+    let idx = sorted.findIndex(e => String(e.Id) === String(entry.rec.item_id));
+    if (idx >= 0) idx += 1;
+    else idx = sorted.findIndex(e => subEpisodeRank(e) > entry.rank);
+    let next = null;
+    for (; idx >= 0 && idx < sorted.length; idx++) {
+      if (!playedIds.has(String(sorted[idx].Id))) { next = sorted[idx]; break; }
+    }
+    if (next) results.push(subListItemForClient(next, null));
+    if (results.length >= start + limit) break;
+  }
+  return { Items: results.slice(start, start + limit), TotalRecordCount: results.length, StartIndex: start };
+}
+function subListPath(pathname) {
+  return String(pathname || '').replace(/^\/emby(?=\/|$)/i, '').replace(/\/+$/, '');
+}
+function subDetectListKind(pathname, url) {
+  const p = subListPath(pathname);
+  if (/^\/Users\/[^/]+\/Items\/Resume$/i.test(p)) return 'resume';
+  if (/^\/Shows\/NextUp$/i.test(p)) return 'nextup';
+  if (/^\/Users\/[^/]+\/Items$/i.test(p)) {
+    const filters = String(url.searchParams.get('Filters') || '').toLowerCase().split(',').map(x => x.trim());
+    if (filters.includes('isresumable')) return 'resume';
+    if (filters.includes('isplayed')) return 'played';
+  }
+  return '';
+}
+async function subHandleLocalList(env, route, upstream, prefix, group, remainingPath, url) {
+  if (!upstream) return null;
+  const kind = subDetectListKind(remainingPath, url);
+  if (!kind) return null;
+  let data;
+  if (kind === 'resume') data = await subBuildResume(env, route, upstream, prefix, group, url);
+  else if (kind === 'nextup') data = await subBuildNextUp(env, route, upstream, prefix, group, url);
+  else data = await subBuildPlayed(env, route, upstream, prefix, group, url);
+  return data;
+}
+async function subHandlePlayedAction(env, request, prefix, group, remainingPath) {
+  const m = String(remainingPath || '').match(/\/Users\/[^/]+\/PlayedItems\/([^/]+)\/?$/i);
+  if (!m) return null;
+  const method = String(request.method || '').toUpperCase();
+  if (method !== 'POST' && method !== 'DELETE') return null;
+  const itemId = decodeURIComponent(m[1]);
+  const played = method === 'POST' ? 1 : 0;
+  await subSaveWatch(env, prefix, group, { item_id: itemId, kind: played ? 'played' : 'progress', position_ticks: 0, runtime_ticks: 0, played });
+  return new Response(JSON.stringify({ Played: !!played, PlaybackPositionTicks: 0, PlayedPercentage: played ? 100 : 0, PlayCount: 0, IsFavorite: false, UnplayedItemCount: 0 }), { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+}
+
 // 关闭 Smart Placement / 回边缘:Cloudflare multipart 设置接口的 placement.mode 只接受 "smart",
 // 不存在 "off"——直接传 {mode:"off"} 会被 CF 判为 invalid placement mode。
 // 回到"离访客最近的边缘节点"的官方做法是:用一份【不带 placement】的全量 multipart 重传脚本。
@@ -669,6 +1144,7 @@ const I = {
   target:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></svg>',
   arrowdown:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
   robot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9.5" cy="13" r="1" fill="currentColor"/><circle cx="14.5" cy="13" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>',
+  users:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14a5.5 5.5 0 0 1 3.5 5.1"/></svg>',
   spy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/><path d="M9.5 14c1 .8 4 .8 5 0"/></svg>',
   flask:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8V3"/><path d="M7 15h10"/></svg>',
   broom:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l8 8M11 11l8-8M4 20l7-7 1 1-7 7-2-1z"/><path d="M6 8l4 4"/></svg>',
@@ -1520,6 +1996,7 @@ const I = {
   target:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></svg>',
   arrowdown:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
   robot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9.5" cy="13" r="1" fill="currentColor"/><circle cx="14.5" cy="13" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>',
+  users:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14a5.5 5.5 0 0 1 3.5 5.1"/></svg>',
   spy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/><path d="M9.5 14c1 .8 4 .8 5 0"/></svg>',
   flask:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8V3"/><path d="M7 15h10"/></svg>',
   broom:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l8 8M11 11l8-8M4 20l7-7 1 1-7 7-2-1z"/><path d="M6 8l4 4"/></svg>',
@@ -1598,8 +2075,16 @@ const HTML_UI = `
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>玛卡巴卡的反代面板</title>
     <style>${CSS_COMMON}</style>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://fastly.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
+    <script>window.Sortable||document.write('<script src="https://registry.npmmirror.com/sortablejs/1.15.6/files/Sortable.min.js"><\\/script>');</script>
+    <script src="https://fastly.jsdelivr.net/npm/chart.js"></script>
+    <script>window.Chart||document.write('<script src="https://registry.npmmirror.com/chart.js/4.4.7/files/dist/chart.umd.js"><\\/script>');</script>
+    <script>
+      // CDN 被墙/被拦截时降级为无拖拽排序、无图表，节点列表仍能正常展开。
+      window.Sortable = window.Sortable || { create: function () { return { destroy: function () {} }; } };
+      window.Chart = window.Chart || function () { return { destroy: function () {} }; };
+      window.Chart.defaults = window.Chart.defaults || {};
+    </script>
     <link rel="icon" type="image/jpeg" href="${EMBY_LOGO}">
     <script>
 const I = {
@@ -1635,6 +2120,7 @@ const I = {
   target:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></svg>',
   arrowdown:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
   robot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9.5" cy="13" r="1" fill="currentColor"/><circle cx="14.5" cy="13" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>',
+  users:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14a5.5 5.5 0 0 1 3.5 5.1"/></svg>',
   spy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/><path d="M9.5 14c1 .8 4 .8 5 0"/></svg>',
   flask:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8V3"/><path d="M7 15h10"/></svg>',
   broom:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l8 8M11 11l8-8M4 20l7-7 1 1-7 7-2-1z"/><path d="M6 8l4 4"/></svg>',
@@ -2597,7 +3083,39 @@ function toSvg(s){
                         </div>
                     </div>
                 </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
+<div style="background:rgba(120,120,120,0.05); border:1px solid var(--border); border-radius:10px; padding:14px;">
+                            <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('embyusers'); loadEmbyUsers();"><span id="setSecArr-embyusers" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.users} Emby 子用户（独立）</div>
+                            <div id="setSec-embyusers" style="display:none; margin-top:10px;">
+                            <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">和上面的面板用户<b style="color:var(--primary);">完全分开</b>：这里只用于 Emby 播放器登录，独立登录名和密码，不占用面板用户，也不影响面板账号。每个子用户<b style="color:var(--primary);">可绑定一个或多个节点</b>，只在这些节点生效；未勾选的节点登录会被拒绝。</div>
+                            <div id="embyUserList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"><span style="color:var(--text-sec);font-size:12px;">点击标题展开加载…</span></div>
+                            <div style="font-size:13px; font-weight:600; margin-bottom:8px;">新建 Emby 子用户</div>
+                            <div id="embyNodePicker" style="position:relative; margin-bottom:8px;">
+                                <div id="embyNodeTrigger" onclick="toggleEmbyNodePicker(event)" style="min-height:42px; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); cursor:pointer; display:flex; align-items:center; gap:8px;">
+                                    <div id="embyNodeChips" style="display:flex; flex-wrap:wrap; gap:4px; flex:1; min-width:0;"><span style="color:var(--text-sec);font-size:13px;">请选择所属节点（可多选）</span></div>
+                                    <span style="color:var(--text-sec);font-size:12px;flex:none;">▾</span>
+                                </div>
+                                <div id="embyNodePanel" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 6px); z-index:30; background:var(--card,#fff); border:1px solid var(--border); border-radius:10px; box-shadow:0 14px 36px rgba(0,0,0,.18); padding:8px;">
+                                    <input id="embyNodeSearch" type="text" placeholder="搜索节点备注或后缀..." oninput="renderEmbyNodeOptions()" style="width:100%; box-sizing:border-box; padding:9px 11px; border:1px solid var(--border); border-radius:7px; background:var(--bg); color:var(--text); font-size:13px;">
+                                    <div id="embyNodeOptions" style="max-height:220px; overflow-y:auto; margin-top:6px;"></div>
+                                    <div style="display:flex; gap:6px; margin-top:6px;">
+                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="selectAllEmbyNodes()">全选</button>
+                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="clearEmbyNodes()">清空</button>
+                                        <button type="button" class="btn-submit" style="flex:1.2; font-size:12px; padding:7px 8px;" onclick="closeEmbyNodePicker()">完成</button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                                <input type="text" id="newEmbyName" placeholder="备注名（可选，如 朋友A）" style="flex:1; min-width:130px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                                <input type="text" id="newEmbyUsername" placeholder="Emby 登录名（3-24位小写字母/数字/-/_）" style="flex:1.5; min-width:200px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                                <input type="text" id="newEmbyPass" placeholder="Emby 密码（6位以上）" style="flex:1.4; min-width:170px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                                <button type="button" class="btn-ghost" onclick="document.getElementById('newEmbyPass').value = genUserPw()" style="white-space:nowrap;">随机生成</button>
+                            </div>
+                            <button class="btn-submit" onclick="createEmbyUser()" style="width:100%;">+ 创建 Emby 子用户</button>
+                            </div>
+                        </div>
+                                        <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
                     <div style="font-size:14px; font-weight:600; margin-bottom:10px;">${I.rocket} 版本</div>
                     <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
                         <span style="font-size:13px;">当前版本：</span>
@@ -5221,6 +5739,165 @@ function toSvg(s){
             const data = await res.json();
             if (data.success) { showToast('已删除'); loadSubscribers(); }
             else alert(data.error || '删除失败');
+        }
+
+async function embyUserApi(body) {
+            const r = await fetch('/api/emby-users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            return await r.json();
+        }
+        function embyNodeMap() {
+            const m = {};
+            (window._embyRoutes || []).forEach(function (r) { m[String(r.prefix)] = r; });
+            return m;
+        }
+        function embyNodeText(p, m) {
+            const r = m[String(p)];
+            return r ? ((r.remark || r.prefix) + '  /' + p + (r.owner ? ' · 私有' : ' · 公共')) : (p + '（节点已删除）');
+        }
+        function renderEmbyNodeChips() {
+            const box = document.getElementById('embyNodeChips'); if (!box) return;
+            const arr = window._embySelectedNodes || [];
+            if (!arr.length) { box.innerHTML = '<span style="color:var(--text-sec);font-size:13px;">请选择所属节点（可多选）</span>'; return; }
+            const m = embyNodeMap();
+            const shown = arr.slice(0, 3);
+            box.innerHTML = shown.map(function (p, i) {
+                return '<span style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:3px 7px;border:1px solid var(--border);border-radius:6px;background:var(--card,#fff);font-size:11px;color:var(--text);">'
+                    + escHtml((m[p] && (m[p].remark || m[p].prefix)) || p)
+                    + ' <span style="color:var(--text-sec);">/' + escHtml(p) + '</span>'
+                    + '<span class="emby-node-x" data-i="' + i + '" style="cursor:pointer;color:var(--text-sec);font-size:14px;line-height:1;padding:0 1px;">×</span></span>';
+            }).join('') + (arr.length > 3 ? '<span style="display:inline-flex;align-items:center;padding:3px 7px;border:1px dashed var(--border-strong);border-radius:6px;color:var(--text-sec);font-size:11px;">+' + (arr.length - 3) + ' 个节点</span>' : '');
+            box.querySelectorAll('.emby-node-x').forEach(function (x) {
+                x.onclick = function (ev) {
+                    ev.stopPropagation();
+                    const i = parseInt(this.getAttribute('data-i'), 10);
+                    if (i >= 0) { window._embySelectedNodes.splice(i, 1); renderEmbyNodeChips(); renderEmbyNodeOptions(); }
+                };
+            });
+        }
+        function filteredEmbyRoutes() {
+            const q = String((document.getElementById('embyNodeSearch') || {}).value || '').trim().toLowerCase();
+            return (window._embyRoutes || []).filter(function (r) {
+                if (!q) return true;
+                return String(r.remark || '').toLowerCase().indexOf(q) >= 0 || String(r.prefix || '').toLowerCase().indexOf(q) >= 0;
+            });
+        }
+        function renderEmbyNodeOptions() {
+            const box = document.getElementById('embyNodeOptions'); if (!box) return;
+            const arr = window._embySelectedNodes || [];
+            const rs = filteredEmbyRoutes();
+            if (!rs.length) { box.innerHTML = '<div style="padding:10px 8px;color:var(--text-sec);font-size:12px;">没有匹配的节点</div>'; return; }
+            box.innerHTML = rs.map(function (r) {
+                const p = String(r.prefix || '');
+                const on = arr.indexOf(p) >= 0;
+                return '<div class="emby-node-opt" data-prefix="' + escHtml(p) + '" style="display:flex;align-items:center;gap:8px;padding:8px 7px;border-radius:7px;cursor:pointer;background:' + (on ? 'var(--primary-soft)' : 'transparent') + ';">'
+                    + '<span style="width:18px;height:18px;flex:none;border:1px solid ' + (on ? 'var(--primary)' : 'var(--border-strong)') + ';border-radius:5px;display:grid;place-items:center;color:var(--primary);font-size:12px;font-weight:700;">' + (on ? '✓' : '') + '</span>'
+                    + '<div style="min-width:0;line-height:1.35;"><b style="font-size:13px;">' + escHtml(r.remark || p) + '</b><span style="display:block;color:var(--text-sec);font-size:11px;">/' + escHtml(p) + (r.owner ? ' · 私有' : ' · 公共') + '</span></div></div>';
+            }).join('');
+            box.querySelectorAll('.emby-node-opt').forEach(function (el) {
+                el.onclick = function (ev) { ev.stopPropagation(); toggleEmbyNode(this.getAttribute('data-prefix')); };
+            });
+        }
+        function toggleEmbyNode(p) {
+            p = String(p || ''); if (!p) return;
+            const arr = window._embySelectedNodes || [];
+            const i = arr.indexOf(p);
+            if (i >= 0) arr.splice(i, 1); else arr.push(p);
+            window._embySelectedNodes = arr;
+            renderEmbyNodeChips(); renderEmbyNodeOptions();
+        }
+        function toggleEmbyNodePicker(ev) {
+            if (ev) ev.stopPropagation();
+            const panel = document.getElementById('embyNodePanel'); if (!panel) return;
+            const open = panel.style.display === 'block';
+            panel.style.display = open ? 'none' : 'block';
+            if (!open) {
+                renderEmbyNodeOptions();
+                setTimeout(function () { const q = document.getElementById('embyNodeSearch'); if (q) q.focus(); }, 0);
+            }
+        }
+        function closeEmbyNodePicker() { const p = document.getElementById('embyNodePanel'); if (p) p.style.display = 'none'; }
+        function selectAllEmbyNodes() {
+            const arr = window._embySelectedNodes || [];
+            filteredEmbyRoutes().forEach(function (r) { const p = String(r.prefix || ''); if (p && arr.indexOf(p) < 0) arr.push(p); });
+            window._embySelectedNodes = arr;
+            renderEmbyNodeChips(); renderEmbyNodeOptions();
+        }
+        function clearEmbyNodes() {
+            window._embySelectedNodes = [];
+            renderEmbyNodeChips(); renderEmbyNodeOptions();
+        }
+        document.addEventListener('click', function (e) {
+            const box = document.getElementById('embyNodePicker');
+            if (box && !box.contains(e.target)) closeEmbyNodePicker();
+        });
+        async function loadEmbyNodes() {
+            try {
+                const res = await fetch('/api/routes', { cache: 'no-store' });
+                const data = await res.json();
+                const rs = Array.isArray(data) ? data : [];
+                window._embyRoutes = rs;
+                const cur = window._embySelectedNodes || [];
+                window._embySelectedNodes = cur.filter(function (p) { return rs.some(function (r) { return String(r.prefix) === String(p); }); });
+                renderEmbyNodeChips(); renderEmbyNodeOptions();
+            } catch (e) {}
+        }
+        async function loadEmbyUsers() {
+            const box = document.getElementById('embyUserList'); if (!box) return;
+            await loadEmbyNodes();
+            try {
+                const res = await fetch('/api/emby-users'); const d = await res.json();
+                if (!d.success) { box.innerHTML = '<span style="color:var(--text-sec);font-size:12px;">加载失败：' + escHtml(d.error || '') + '</span>'; return; }
+                const us = d.users || []; window._embyUsers = us;
+                const nm = embyNodeMap();
+                if (!us.length) { box.innerHTML = '<div style="color:var(--text-sec);font-size:12px;">暂无 Emby 子用户</div>'; return; }
+                box.innerHTML = us.map(function (u) {
+                    const nps = (Array.isArray(u.node_prefixes) && u.node_prefixes.length) ? u.node_prefixes : (u.node_prefix ? [u.node_prefix] : []);
+                    const nodeText = nps.length ? nps.map(function (p) { return escHtml(embyNodeText(p, nm)); }).join('<br>') : '未绑定节点';
+                    return '<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--bg);">'
+                        + '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">'
+                        + '<div><b>' + escHtml(u.name || u.username) + '</b> <span style="color:var(--text-sec);font-size:12px;">/' + escHtml(u.username) + '/</span>' + (u.enabled ? '' : ' <span style="color:#ff3b30;font-size:12px;">已停用</span>') + '</div>'
+                        + '<div style="font-size:12px;color:var(--text-sec);">Emby 子用户</div></div>'
+                        + '<div style="font-size:11px;color:var(--text-sec);margin:4px 0 0;line-height:1.6;">所属节点：<br>' + nodeText + '</div>'
+                        + (u.note ? '<div style="font-size:11px;color:var(--text-sec);margin:4px 0 0;">备注：' + escHtml(u.note) + '</div>' : '')
+                        + '<div style="font-size:11px;color:var(--text-sec);margin:4px 0 8px;">最近登录：' + escHtml(u.last_login || '从未') + '</div>'
+                        + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
+                        + '<button class="btn-ghost" style="font-size:12px;padding:4px 10px;" onclick="embyUserResetPw(' + u.id + ')">改密码</button>'
+                        + '<button class="btn-ghost" style="font-size:12px;padding:4px 10px;" onclick="embyUserToggle(' + u.id + ',' + (u.enabled ? 0 : 1) + ')">' + (u.enabled ? '停用' : '启用') + '</button>'
+                        + '<button class="btn-del" style="font-size:12px;padding:4px 10px;" onclick="embyUserDelete(' + u.id + ')">删除</button></div></div>';
+                }).join('');
+            } catch (e) { box.innerHTML = '<span style="color:var(--text-sec);font-size:12px;">加载失败</span>'; }
+        }
+        async function createEmbyUser() {
+            const nodes = (window._embySelectedNodes || []).slice();
+            const name = document.getElementById('newEmbyName').value.trim();
+            const username = document.getElementById('newEmbyUsername').value.trim().toLowerCase();
+            const password = document.getElementById('newEmbyPass').value.trim();
+            if (!nodes.length) { alert('请至少选择一个所属节点'); return; }
+            if (!username || password.length < 6) { alert('请填写 Emby 登录名，密码至少 6 位'); return; }
+            const d = await embyUserApi({ action: 'create', name, username, password, node_prefixes: nodes });
+            if (d.success) {
+                const list = nodes.map(function (p) { return '/' + p; }).join('、');
+                const urls = nodes.map(function (p) { return 'https://' + location.host + '/' + p + '/emby'; }).join('\\n');
+                alert('Emby 子用户已创建\\n\\n所属节点：' + list + '\\n登录名：' + username + '\\n密码：' + password + '\\n播放器地址：\\n' + urls + '\\n\\n该账号只在这些节点生效；密码只存哈希，忘记只能改密。');
+                ['newEmbyName', 'newEmbyUsername', 'newEmbyPass'].forEach(function (id) { document.getElementById(id).value = ''; });
+                loadEmbyUsers();
+            } else alert(d.error || '创建失败');
+        }
+        async function embyUserResetPw(id) {
+            const v = prompt('输入新的 Emby 密码（6位以上）', ''); if (v === null) return;
+            const pw = v.trim(); if (pw.length < 6) { alert('密码至少 6 位'); return; }
+            const d = await embyUserApi({ action: 'resetpw', id, password: pw });
+            if (d.success) { alert('Emby 密码已更新，旧登录已失效'); loadEmbyUsers(); } else alert(d.error || '操作失败');
+        }
+        async function embyUserToggle(id, en) {
+            const d = await embyUserApi({ action: 'update', id, enabled: !!en });
+            if (d.success) { showToast(en ? 'Emby 子用户已启用' : 'Emby 子用户已停用'); loadEmbyUsers(); } else alert(d.error || '操作失败');
+        }
+        async function embyUserDelete(id) {
+            const u = (window._embyUsers || []).find(function (x) { return x.id === id; });
+            if (!confirm('确定删除 Emby 子用户「' + ((u && (u.name || u.username)) || id) + '」？\\n其 token 和观看记录会一并删除，不可恢复。')) return;
+            const d = await embyUserApi({ action: 'delete', id });
+            if (d.success) { showToast('已删除'); loadEmbyUsers(); } else alert(d.error || '删除失败');
         }
 
         // ============ 真用户系统:管理员用户管理 + 用户个人视图 ============
@@ -10342,7 +11019,93 @@ const __NORMAL_WORKER = {
             } catch (e) { return Response.json({ success: false, error: e.message }); }
         }
 
-        // 版本信息（登录可见）：当前版本 + 更新提醒开关
+        // Emby 子用户（独立于面板用户，仅管理员）
+        if (url.pathname === '/api/emby-users' && request.method === 'GET') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                await ensureSubSchema(env);
+                const { results } = await env.DB.prepare('SELECT id, name, username, enabled, note, node_prefix, node_prefixes, created_at, last_login FROM emby_subusers ORDER BY id').all();
+                const users = (results || []).map(u => Object.assign({}, u, { node_prefixes: subNodeList(u) }));
+                return Response.json({ success: true, users });
+            } catch (e) { return Response.json({ success: false, error: e.message }); }
+        }
+        if (url.pathname === '/api/emby-users' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                await ensureUsersSchema(env);
+                await ensureSubSchema(env);
+                const b = await request.json();
+                const action = String(b.action || '');
+                if (action === 'create') {
+                    const name = String(b.name || '').trim().slice(0, 40);
+                    const username = String(b.username || '').trim().toLowerCase();
+                    const password = String(b.password || '').trim();
+                    const note = String(b.note || '').trim().slice(0, 100);
+                    const rawNodes = Array.isArray(b.node_prefixes) ? b.node_prefixes : (b.node_prefix ? [b.node_prefix] : []);
+                    const nodePrefixes = Array.from(new Set(rawNodes.map(x => String(x || '').trim()).filter(Boolean)));
+                    if (!nodePrefixes.length) return Response.json({ success: false, error: '请选择至少一个所属节点' });
+                    if (nodePrefixes.length > 100) return Response.json({ success: false, error: '一次最多绑定 100 个节点' });
+                    const ph = nodePrefixes.map(() => '?').join(',');
+                    const nodes = await env.DB.prepare('SELECT prefix FROM routes WHERE prefix IN (' + ph + ')').bind(...nodePrefixes).all();
+                    const found = new Set((nodes.results || []).map(r => String(r.prefix)));
+                    const missing = nodePrefixes.filter(x => !found.has(x));
+                    if (missing.length) return Response.json({ success: false, error: '这些节点已不存在：' + missing.join('、') });
+                    if (!USER_SUFFIX_RE.test(username)) return Response.json({ success: false, error: '登录名需为 3-24 位小写字母/数字/下划线/短横线' });
+                    if (USER_RESERVED_SUFFIX.indexOf(username) >= 0) return Response.json({ success: false, error: '该登录名是系统保留词,请更换' });
+                    if (password.length < 6 || password.length > 64) return Response.json({ success: false, error: '密码需 6-64 位' });
+                    const dup = await env.DB.prepare('SELECT id FROM emby_subusers WHERE LOWER(username) = ?').bind(username).first();
+                    if (dup) return Response.json({ success: false, error: '该 Emby 登录名已存在' });
+                    const panelDup = await env.DB.prepare('SELECT id FROM panel_users WHERE LOWER(suffix) = ?').bind(username).first();
+                    if (panelDup) return Response.json({ success: false, error: '该登录名与面板用户后缀冲突,请换一个' });
+                    await env.DB.prepare('INSERT INTO emby_subusers (name, username, pass_hash, enabled, note, node_prefix, node_prefixes) VALUES (?, ?, ?, 1, ?, ?, ?)')
+                        .bind(name || username, username, await subMakePasswordHash(password), note, nodePrefixes[0], JSON.stringify(nodePrefixes)).run();
+                    return Response.json({ success: true });
+                }
+                const id = parseInt(b.id, 10);
+                if (!id) return Response.json({ success: false, error: '参数错误' });
+                const u = await env.DB.prepare('SELECT * FROM emby_subusers WHERE id = ?').bind(id).first();
+                if (!u) return Response.json({ success: false, error: 'Emby 子用户不存在' });
+                if (action === 'resetpw') {
+                    const password = String(b.password || '').trim();
+                    if (password.length < 6 || password.length > 64) return Response.json({ success: false, error: '密码需 6-64 位' });
+                    await env.DB.prepare('UPDATE emby_subusers SET pass_hash = ? WHERE id = ?').bind(await subMakePasswordHash(password), id).run();
+                    await env.DB.prepare('DELETE FROM emby_tokens WHERE subuser_id = ?').bind(id).run();
+                    return Response.json({ success: true });
+                }
+                if (action === 'update') {
+                    let nextNodes = subNodeList(u);
+                    if (b.node_prefixes !== undefined || b.node_prefix !== undefined) {
+                        const rawNodes = Array.isArray(b.node_prefixes) ? b.node_prefixes : (b.node_prefix ? [b.node_prefix] : []);
+                        nextNodes = Array.from(new Set(rawNodes.map(x => String(x || '').trim()).filter(Boolean)));
+                        if (!nextNodes.length) return Response.json({ success: false, error: '请选择至少一个所属节点' });
+                        const ph = nextNodes.map(() => '?').join(',');
+                        const nodes = await env.DB.prepare('SELECT prefix FROM routes WHERE prefix IN (' + ph + ')').bind(...nextNodes).all();
+                        const found = new Set((nodes.results || []).map(r => String(r.prefix)));
+                        const missing = nextNodes.filter(x => !found.has(x));
+                        if (missing.length) return Response.json({ success: false, error: '这些节点已不存在：' + missing.join('、') });
+                    }
+                    const prevKey = JSON.stringify(subNodeList(u));
+                    const nextKey = JSON.stringify(nextNodes);
+                    await env.DB.prepare('UPDATE emby_subusers SET name = ?, note = ?, enabled = ?, node_prefix = ?, node_prefixes = ? WHERE id = ?')
+                        .bind(b.name !== undefined ? String(b.name).trim().slice(0, 40) : u.name,
+                              b.note !== undefined ? String(b.note).trim().slice(0, 100) : u.note,
+                              b.enabled !== undefined ? (b.enabled ? 1 : 0) : u.enabled,
+                              nextNodes[0] || '', nextKey, id).run();
+                    if (nextKey !== prevKey) await env.DB.prepare('DELETE FROM emby_tokens WHERE subuser_id = ?').bind(id).run();
+                    return Response.json({ success: true });
+                }
+                if (action === 'delete') {
+                    await env.DB.prepare('DELETE FROM emby_tokens WHERE subuser_id = ?').bind(id).run();
+                    await env.DB.prepare("DELETE FROM emby_watch WHERE group_key = ?").bind('s:' + String(id)).run();
+                    await env.DB.prepare('DELETE FROM emby_subusers WHERE id = ?').bind(id).run();
+                    return Response.json({ success: true });
+                }
+                return Response.json({ success: false, error: '未知操作' });
+            } catch (e) { return Response.json({ success: false, error: e.message }); }
+        }
+
+
+// 版本信息（登录可见）：当前版本 + 更新提醒开关
         if (url.pathname === '/api/version' && request.method === 'GET') {
             let updateNotify = true;
             try {
@@ -11822,7 +12585,7 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
         // ==========================================
         let targetUrls = []; let currentMode = 'off'; let enableCache = true; let remainingPath = '';
         let redirectDirect = false; let redirectRules = []; let strmOpt = false; let forceDirect = false;
-        let decodedPath; try { decodedPath = decodeURIComponent(url.pathname); } catch (e) { decodedPath = url.pathname; } let matchedPrefix = null;
+        let decodedPath; try { decodedPath = decodeURIComponent(url.pathname); } catch (e) { decodedPath = url.pathname; } let matchedPrefix = null; let matchedRoute = null; let subAuth = null;
         let proxyOrigin = new URL(request.url).origin;
 
         // 反代 Token 门禁：开启后代理路径必须带 /密钥/ 前缀
@@ -12431,17 +13194,54 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 strmOpt = route.strm_opt === 'on';
                 forceDirect = route.force_direct === 'on' || env.FORCE_DIRECT_PLAY === '1';
                 try { redirectRules = route.redirect_rules ? JSON.parse(route.redirect_rules) : []; if (!Array.isArray(redirectRules)) redirectRules = []; } catch (e) { redirectRules = []; }
-                matchedPrefix = prefix; remainingPath = '/' + pathParts.slice(1 + prefixSegs).join('/');
+                matchedPrefix = prefix; matchedRoute = route; remainingPath = '/' + pathParts.slice(1 + prefixSegs).join('/');
                 let tokenPrefixForNormalize = '';
                 try { const ptN = await tokenPromise; if (ptN && ptN.enabled && ptN.key) tokenPrefixForNormalize = ptN.key; } catch(e) {}
                 remainingPath = normalizeRemainingPathForPlayback(remainingPath, matchedPrefix, tokenPrefixForNormalize);
                 targetUrls = route.target.split(',').map(s => s.trim()).filter(Boolean);
+
+                // 子用户登录：播放器用「Emby 子用户名 + 独立密码」登录，代理换发虚拟 token，
+                // 背后仍然用节点配置的上游 Emby 账号取流。原站账号登录继续走原透传逻辑。
+                if (request.method === 'POST' && /\/Users\/AuthenticateByName\/?$/i.test(remainingPath)) {
+                    const handledLogin = await subHandleLogin(env, request, route, prefix, url);
+                    if (handledLogin) return handledLogin;
+                }
+                // 带 vsub_ 的请求：把虚拟 token / 虚拟 UserId 换成上游真实值。
+                subAuth = await resolveSubAuth(env, request, url, prefix);
+                if (subAuth) {
+                    remainingPath = subRewriteUserIdInPath(remainingPath, subAuth.virtualUserId, subAuth.realUserId);
+                    const authKeys = ['api_key', 'x-emby-token', 'x-mediabrowser-token', 'access_token', 'token'];
+                    for (const key of Array.from(url.searchParams.keys())) {
+                        const lk = String(key).toLowerCase();
+                        if (authKeys.includes(lk) && url.searchParams.get(key) === subAuth.token) url.searchParams.set(key, subAuth.realToken);
+                        else if ((lk === 'userid' || lk === 'x-emby-userid' || lk === 'x-mediabrowser-userid') && url.searchParams.get(key) === subAuth.virtualUserId) url.searchParams.set(key, subAuth.realUserId);
+                    }
+                }
 
                 if (remainingPath.startsWith('/http://') || remainingPath.startsWith('/https://')) { targetUrls = [remainingPath.substring(1)]; remainingPath = ''; }
             } catch (e) { return new Response("DB Error: " + e.message, { status: 500 }); }
         }
 
         if (targetUrls.length === 0) return new Response("404: Target empty", { status: 404 });
+
+        // 子用户本地列表与已看操作：Resume / NextUp / 已看列表不能交给共享上游账号计算。
+        if (matchedRoute && subAuth) {
+            const subOrigins = getTargetOrigins(targetUrls);
+            const subSafePrefix = matchedPrefix ? '/' + proxyTokenPrefix(await getProxyToken(env)) + matchedPrefix : '';
+            if (request.method === 'GET') {
+                const localData = await subHandleLocalList(env, matchedRoute, { token: subAuth.realToken, userId: subAuth.realUserId }, matchedPrefix, subAuth.group, remainingPath, url);
+                if (localData) {
+                    const out = rewriteSourceUrlsInJson(localData, subOrigins, proxyOrigin, subSafePrefix);
+                    return new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+                }
+            }
+            if (request.method === 'POST' || request.method === 'DELETE') {
+                const playedResponse = await subHandlePlayedAction(env, request, matchedPrefix, subAuth.group, remainingPath);
+                if (playedResponse) return playedResponse;
+            }
+            // 播放开始 / 进度 / 停止：写本地子用户观看状态（进度 30 秒节流，停止强制写）。
+            try { await subRecordWatch(env, request, matchedPrefix, subAuth.group, remainingPath); } catch (e) { console.log('sub watch write failed:', e.message); }
+        }
 
         // ==========================================
         // 2.75 EMOS 聚合伪装(3.4.30)
@@ -12655,6 +13455,7 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 const targetUrl = new URL(targetUrlStr);
                 const newHeaders = new Headers(request.headers); newHeaders.set("Host", targetUrl.host);
                 stripPanelCookie(newHeaders);
+                if (subAuth) subApplyAuthToHeaders(newHeaders, subAuth);
                 // Doctor-only client disguise. The marker is honored only for a valid admin panel
                 // session and is always removed before the upstream request.
                 newHeaders.delete('X-Emby-Doctor-Test');
@@ -12917,6 +13718,25 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 }
             } catch (e) {
                 console.log("PlaybackInfo JSON 重写失败:", e.message);
+            }
+        }
+
+        // 子用户响应：UserData 必须按本地观看状态覆盖，防止共享上游账号的进度串给别的子用户。
+        // 没有本地记录的条目一律清空 Played / PlaybackPositionTicks，避免泄露原站账号历史。
+        if (subAuth && finalResponse.status === 200 && responseHeaders.get("content-type")?.includes("json")) {
+            try {
+                const cloned = finalResponse.clone();
+                const text = await cloned.text();
+                const data = JSON.parse(text);
+                const rows = await subWatchRows(env, matchedPrefix, subAuth.group);
+                const recMap = new Map(rows.map(r => [String(r.item_id), r]));
+                subApplyOverlayToJson(data, recMap);
+                let outData = data;
+                if (hasJsonRewriteCandidate(text, targetOrigins)) outData = rewriteSourceUrlsInJson(outData, targetOrigins, proxyOrigin, safePrefix);
+                dropBodyIntegrityHeaders(responseHeaders);
+                return new Response(JSON.stringify(outData), { status: finalResponse.status, statusText: finalResponse.statusText, headers: responseHeaders });
+            } catch (e) {
+                console.log("子用户 UserData 覆盖失败:", e.message);
             }
         }
 
