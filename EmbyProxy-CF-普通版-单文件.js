@@ -1598,8 +1598,16 @@ const HTML_UI = `
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>玛卡巴卡的反代面板</title>
     <style>${CSS_COMMON}</style>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://fastly.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
+    <script>window.Sortable||document.write('<script src="https://registry.npmmirror.com/sortablejs/1.15.6/files/Sortable.min.js"><\\/script>');</script>
+    <script src="https://fastly.jsdelivr.net/npm/chart.js"></script>
+    <script>window.Chart||document.write('<script src="https://registry.npmmirror.com/chart.js/4.4.7/files/dist/chart.umd.js"><\\/script>');</script>
+    <script>
+      // CDN 被墙/被拦截时降级为无拖拽排序、无图表，节点列表仍能正常展开。
+      window.Sortable = window.Sortable || { create: function () { return { destroy: function () {} }; } };
+      window.Chart = window.Chart || function () { return { destroy: function () {} }; };
+      window.Chart.defaults = window.Chart.defaults || {};
+    </script>
     <link rel="icon" type="image/jpeg" href="${EMBY_LOGO}">
     <script>
 const I = {
