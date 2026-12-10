@@ -1,5 +1,5 @@
-// VERSION: 4.1.14
-const CURRENT_VERSION = "4.1.14";
+// VERSION: 4.1.15
+const CURRENT_VERSION = "4.1.15";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -1093,8 +1093,8 @@ let routesSchemaReady = false;
 let lastLogsCleanAt = 0;
 const BANDWIDTH_CACHE_TTL = 120000; // 带宽统计内存缓存:2 分钟
 const bandwidthCache = new Map();
-const GITHUB_RAW_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/refs/heads/main/worker.js";
-const CHANGELOG_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/refs/heads/main/changelog.json";
+const GITHUB_RAW_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/main/worker.js";
+const CHANGELOG_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/main/changelog.json";
 
 // ============ 边缘缓存全局配置(可在此关闭) ============
 // EDGE_CACHE_STATIC_TTL:静态资源(图片/js/css/字体)边缘缓存秒数(默认 1 天,与旧版一致)
