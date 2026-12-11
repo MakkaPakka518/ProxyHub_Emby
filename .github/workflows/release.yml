@@ -32,12 +32,12 @@ jobs:
           ver = str(v.get('version', '')).strip()
           if not re.fullmatch(r'\d+\.\d+\.\d+', ver):
               sys.exit(f'changelog.json 顶部版本号非法: {ver!r}')
-          src = open('明文/worker.js', encoding='utf-8').read()
+          src = open('worker.js', encoding='utf-8').read()
           m = re.search(r'const CURRENT_VERSION\s*=\s*"([^"]+)"', src)
           if not m:
-              sys.exit('明文/worker.js 找不到 CURRENT_VERSION')
+              sys.exit('worker.js 找不到 CURRENT_VERSION')
           if m.group(1) != ver:
-              sys.exit(f'版本不一致: changelog={ver}, 明文 worker={m.group(1)}')
+              sys.exit(f'版本不一致: changelog={ver}, worker={m.group(1)}')
           body = '## ' + ver + (' ' + v['title'] if v.get('title') else '') + '\n\n'
           body += '\n'.join('- ' + it for it in v.get('items', []))
           with open('body.md', 'w', encoding='utf-8') as f:
