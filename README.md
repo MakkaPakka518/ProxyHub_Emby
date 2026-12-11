@@ -34,6 +34,7 @@
 
 3. **完整明文源码**
    备份库 [`EMBY-PROXY-BACKUP`](https://github.com/MakkaPakka518/EMBY-PROXY-BACKUP) 的 `CF/正常/worker.js`；公开库只保留混淆后的发布文件 `worker.js`。
+   > 混淆边界：只允许混淆 `//网页区域` **以下**代码；上方的补丁、更新地址等必须保持明文，否则在线更新会失效。
 
 ---
 
