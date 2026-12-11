@@ -1,5 +1,5 @@
-// VERSION: 4.1.15
-const CURRENT_VERSION = "4.1.15";
+// VERSION: 4.1.16
+const CURRENT_VERSION = "4.1.16";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -12941,6 +12941,29 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
             }
             try {
                 const parsed = new URL(location);
+                // 源站若用自身公网域名生成绝对 302，而该域名恰好就是反代域名，
+                // 必须把它当成本地节点路径，而不是“外部绝对 URL”再编码一层。
+                // 否则会生成 /前缀/https%3A%2F%2F反代域名...，Worker 再 fetch 自己，最终 522。
+                const proxyParsed = new URL(proxyOrigin);
+                if (parsed.host === proxyParsed.host) {
+                    const localPath = parsed.pathname + parsed.search + parsed.hash;
+                    const prefix = safePrefix || '';
+                    if (prefix && (localPath === prefix || localPath.startsWith(prefix + '/'))) {
+                        const rest = localPath.slice(prefix.length);
+                        // 兼容已经下发过的旧坏链：/前缀/https%3A%2F%2F反代域名/...
+                        if (/^\/https?%3A/i.test(rest)) {
+                            try {
+                                const inner = new URL(decodeURIComponent(rest.slice(1)));
+                                if (inner.host === proxyParsed.host) {
+                                    return proxyOrigin + prefix + inner.pathname + inner.search + inner.hash;
+                                }
+                                return rewriteRedirectLocation(inner.href, targetUrl, targetOrigins, proxyOrigin, safePrefix);
+                            } catch (e) {}
+                        }
+                        return proxyOrigin + localPath;
+                    }
+                    return proxyOrigin + prefix + (localPath.startsWith('/') ? localPath : '/' + localPath);
+                }
                 if (targetOrigins.includes(parsed.origin)) {
                     if (!safePrefix) return `${proxyOrigin}/${encodeURIComponent(location)}`;
                     return proxyOrigin + safePrefix + parsed.pathname + parsed.search + parsed.hash;
@@ -13600,7 +13623,11 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 newHeaders.delete("cf-visitor"); newHeaders.delete("x-forwarded-for"); newHeaders.delete("x-real-ip");
 
                 newHeaders.set("X-Forwarded-Proto", url.protocol.replace(':', ''));
-                newHeaders.set("X-Forwarded-Host", url.host);
+                // 必须回填源站 host，而不是反代自身域名。
+                // 部分 Emby/OpenList 插件会用 X-Forwarded-Host 生成绝对 302；
+                // 若这里填反代域名，302 会指回反代自己，随后被当成外部 URL 编码成
+                // /前缀/https%3A%2F%2F反代域名...，形成自请求循环并返回 522。
+                newHeaders.set("X-Forwarded-Host", targetUrl.host);
 
                 // EMOS 专用模式：按 emos.dpdns.org/proxy 要求——
                 // 必填 EMOS-PROXY-ID / EMOS-PROXY-NAME 两枚头，强制透传真实 IP(X-Forwarded-For)，忽略 custom_ip 伪装
@@ -13729,7 +13756,8 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
             if (location && finalTargetUrl) {
                 try {
                     const destination = new URL(location, finalTargetUrl);
-                    const isExternal = (destination.protocol === 'http:' || destination.protocol === 'https:')
+                    const isSelfRedirect = proxyOrigin && destination.host === new URL(proxyOrigin).host;
+                    const isExternal = !isSelfRedirect && (destination.protocol === 'http:' || destination.protocol === 'https:')
                         && !targetOrigins.includes(destination.origin);
                     if (isExternal) {
                         let direct = redirectDirect;
