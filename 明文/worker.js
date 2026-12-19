@@ -1468,6 +1468,10 @@ const CSS_COMMON = `
     .card-header .purge-mini + .card-tools{margin-left:0}
     .notify-btn-row{display:flex;gap:8px;flex-wrap:wrap}
     .notify-btn-row>button{flex:1 1 auto;min-width:fit-content;flex-shrink:0;white-space:nowrap}
+    .node-req-card{background:var(--bg); border:1px solid var(--border); border-radius:12px; padding:12px 14px; display:flex; align-items:center; gap:12px;}
+    .node-req-info{flex:1; min-width:0;}
+    .node-req-actions{flex:0 0 auto; display:flex; flex-direction:column; gap:8px; width:88px;}
+    .node-req-actions>button{width:100%; padding:7px 10px; font-size:13px;}
     .notify-btn-row>.btn-submit{flex:1 1 100%}
     @media (min-width:600px){.notify-btn-row>.btn-submit{flex:0 0 auto;min-width:96px}}
     .btn-ghost:hover{border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-soft)}
@@ -5234,14 +5238,16 @@ function toSvg(s){
             if (!NODE_REQS.length) { box.innerHTML = '<div style="text-align:center; color:var(--text-sec); font-size:14px; padding:30px;">暂无节点申请</div>'; return; }
             box.innerHTML = NODE_REQS.map(r => {
                 const urls = parseReqUrls(r.url);
-                return '<div style="background:var(--bg); border:1px solid var(--border); border-radius:12px; padding:12px 14px; display:flex; align-items:center; gap:10px; flex-wrap:wrap;">' +
-                '<div style="flex:1; min-width:200px;">' +
+                return '<div class="node-req-card">' +
+                '<div class="node-req-info">' +
                     '<div style="font-weight:600; font-size:14px;">' + escHtml(r.name) + '</div>' +
                     '<div style="font-size:12px; color:var(--text-sec); word-break:break-all; line-height:1.7;">' + urls.map(u => '• ' + escHtml(u)).join('<br>') + '</div>' +
                     '<div style="font-size:11px; color:var(--text-faint); margin-top:2px;">' + escHtml(r.created_at || '') + '</div>' +
                 '</div>' +
-                '<button class="btn-submit" onclick="approveNodeReq(' + r.id + ')" style="padding:7px 14px; font-size:13px;">${I.check} 同意</button>' +
-                '<button class="btn-ghost" onclick="rejectNodeReq(' + r.id + ')" style="padding:7px 14px; font-size:13px;">${I.xmark} 拒绝</button>' +
+                '<div class="node-req-actions">' +
+                    '<button class="btn-submit" onclick="approveNodeReq(' + r.id + ')">${I.check} 同意</button>' +
+                    '<button class="btn-ghost" onclick="rejectNodeReq(' + r.id + ')">${I.xmark} 拒绝</button>' +
+                '</div>' +
                 '</div>';
             }).join('');
         }
