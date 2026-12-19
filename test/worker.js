@@ -1958,7 +1958,8 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
       --set-err-text:#b91c1c;
       --set-switch-off:#d1d5db;
       position:fixed; inset:0; z-index:1100; display:none; background:var(--set-page-bg); color:var(--set-text);
-      overflow-y:auto; -webkit-overflow-scrolling:touch; padding:0;
+      width:100%; max-width:100vw; overflow-x:hidden!important; overflow-y:auto; overscroll-behavior:contain;
+      touch-action:pan-y; -webkit-overflow-scrolling:touch; padding:0;
       font-family:system-ui,-apple-system,"PingFang SC","Noto Sans SC",sans-serif;
     }
     body.dark #accountModal.account-page{
@@ -1985,9 +1986,10 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
       --set-err-text:#f87171;
       --set-switch-off:#3b4659;
     }
-    body.account-page-open{overflow:hidden}
+    html.account-page-open, body.account-page-open{overflow:hidden!important; overscroll-behavior:none; touch-action:pan-y;}
+    body.account-page-open{width:100%; height:100%;}
     body.account-page-open .topbar, body.account-page-open .ds-dock{display:none!important}
-    #accountModal .modal-box{max-width:720px; width:100%; margin:0 auto; padding:0; background:transparent!important; border:none!important; border-radius:0!important; box-shadow:none!important; animation:none!important; backdrop-filter:none!important; -webkit-backdrop-filter:none!important;}
+    #accountModal .modal-box{max-width:720px; width:100%; min-width:0; margin:0 auto; padding:0; background:transparent!important; border:none!important; border-radius:0!important; box-shadow:none!important; animation:none!important; backdrop-filter:none!important; -webkit-backdrop-filter:none!important;}
     #accountModal .account-page-head{position:sticky; top:0; z-index:30; margin:0; padding:max(10px, env(safe-area-inset-top)) 16px 10px; min-height:56px; box-sizing:border-box; background:var(--set-page-bg); border-bottom:1px solid var(--set-border); justify-content:space-between;}
     #accountModal .account-head-left{display:flex; align-items:center; gap:10px; min-width:0;}
     #accountModal .modal-head h2{font-size:18px; font-weight:700; color:var(--set-text); line-height:1.2; margin:0;}
@@ -1996,8 +1998,8 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
     #accountModal .modal-head .account-back-btn:focus-visible{outline:2px solid var(--set-accent); outline-offset:-2px;}
     #accountModal .account-back-icon{width:22px; height:22px;}
     #accountModal .account-head-version{background:var(--set-accent); color:#fff; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap;}
-    #accountModal .set-page{padding:4px 16px calc(40px + env(safe-area-inset-bottom)); box-sizing:border-box; width:100%;}
-    #accountSubPanel, #accountUserPanel{max-width:720px; margin:0 auto; padding:8px 16px calc(40px + env(safe-area-inset-bottom)); box-sizing:border-box; width:100%;}
+    #accountModal .set-page{padding:4px 16px calc(40px + env(safe-area-inset-bottom)); box-sizing:border-box; width:100%; min-width:0;}
+    #accountSubPanel, #accountUserPanel{max-width:720px; margin:0 auto; padding:8px 16px calc(40px + env(safe-area-inset-bottom)); box-sizing:border-box; width:100%; min-width:0; overflow-wrap:anywhere;}
     .set-group-title{margin:20px 4px 8px; font-size:12px; font-weight:600; letter-spacing:.04em; line-height:16px; color:#5b6472;}
     body.dark .set-group-title{color:var(--set-muted);}
     .set-group-title:first-child{margin-top:8px;}
@@ -2097,7 +2099,7 @@ const LANDING_UI = "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"ut
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="theme-color" content="#060a13">
     <title>系统授权</title>
     <style>
@@ -2250,7 +2252,7 @@ const HTML_UI = `
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>玛卡巴卡的反代面板</title>
     <style>${CSS_COMMON}</style>
     <script src="https://fastly.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
@@ -5567,8 +5569,9 @@ function toSvg(s){
             if (!modal) return;
             modal.style.display = 'block';
             modal.setAttribute('aria-hidden', 'false');
-            modal.scrollTop = 0;
+            modal.scrollTop = 0; modal.scrollLeft = 0;
             document.body.classList.add('account-page-open');
+            document.documentElement.classList.add('account-page-open');
             if (!fromHistory && location.hash !== '#/settings') {
                 try { history.pushState({ accountPage: true }, '', '#/settings'); } catch (e) { location.hash = '#/settings'; }
             }
@@ -5608,6 +5611,7 @@ function toSvg(s){
             modal.style.display = 'none';
             modal.setAttribute('aria-hidden', 'true');
             document.body.classList.remove('account-page-open');
+            document.documentElement.classList.remove('account-page-open');
             if (!fromHistory && location.hash === '#/settings') {
                 if (history.state && history.state.accountPage) history.back();
                 else {
@@ -5624,6 +5628,32 @@ function toSvg(s){
         document.addEventListener('keydown', function(e) {
             if (e.key === 'Escape' && document.body.classList.contains('account-page-open')) closeAccountModal();
         });
+        // 设置页像原生 App：禁止双指缩放、双击放大与横向滑动/回弹
+        (function bindAccountViewportLock() {
+            var modal = document.getElementById('accountModal');
+            if (!modal) return;
+            var sx = 0, sy = 0;
+            function isOpen() { return document.body.classList.contains('account-page-open'); }
+            ['gesturestart', 'gesturechange', 'gestureend'].forEach(function(evt) {
+                document.addEventListener(evt, function(e) { if (isOpen()) e.preventDefault(); }, { passive: false });
+            });
+            document.addEventListener('touchstart', function(e) {
+                if (isOpen() && e.touches && e.touches.length > 1) e.preventDefault();
+            }, { passive: false });
+            document.addEventListener('touchmove', function(e) {
+                if (!isOpen()) return;
+                if (e.touches && e.touches.length > 1) { e.preventDefault(); return; }
+                if (e.touches && e.touches.length === 1) {
+                    var dx = Math.abs(e.touches[0].clientX - sx), dy = Math.abs(e.touches[0].clientY - sy);
+                    if (dx > dy && dx > 6) e.preventDefault();
+                }
+            }, { passive: false });
+            document.addEventListener('dblclick', function(e) { if (isOpen()) e.preventDefault(); }, { passive: false });
+            modal.addEventListener('touchstart', function(e) {
+                if (e.touches && e.touches.length === 1) { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }
+            }, { passive: true });
+            modal.addEventListener('scroll', function() { if (modal.scrollLeft !== 0) modal.scrollLeft = 0; }, { passive: true });
+        })();
         let PT = { enabled: false, key: '' };
         function entryUrl(prefix) {
             return 'https://' + window.location.host + '/' + (PT.enabled ? PT.key + '/' : '') + prefix;
