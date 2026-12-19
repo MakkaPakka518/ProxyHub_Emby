@@ -2557,7 +2557,7 @@ function toSvg(s){
 
     <div class="container">
 
-        <div id="view-nodes" class="page-view active">
+        <div id="view-nodes" class="page-view">
 
             <div class="card hero-card" id="deploy-card">
                 <div class="hero-core">
@@ -6541,9 +6541,9 @@ async function embyUserApi(body) {
         }
         function applyUserMode() {
             document.querySelectorAll('.admin-only').forEach(el => el.style.display = 'none');
-            const dockItems = document.querySelectorAll('.ds-dock-item');
-            if (dockItems[1]) dockItems[1].style.display = 'none';
-            if (dockItems[2]) dockItems[2].style.display = 'none';
+            document.querySelectorAll('.ds-dock-item[data-view="overview"], .ds-dock-item[data-view="speed"]').forEach(el => el.style.display = 'none');
+            const nodesDockBtn = document.querySelector('.ds-dock-item[data-view="nodes"]');
+            if (nodesDockBtn && typeof window.switchDsView === 'function') window.switchDsView('nodes', nodesDockBtn);
             const speedView = document.getElementById('view-speed');
             if (speedView) speedView.innerHTML = '<div style="padding:40px;text-align:center;color:var(--text-sec);font-size:14px;">真用户无测速与 DNS 权限</div>';
             const setView = document.getElementById('view-settings');
@@ -6580,9 +6580,9 @@ async function embyUserApi(body) {
                     if (dc) dc.style.display = 'none';
                 }
             }
-            const dockItems = document.querySelectorAll('.ds-dock-item');
-            if (dockItems[1]) dockItems[1].style.display = 'none';
-            if (dockItems[2]) dockItems[2].style.display = 'none';
+            document.querySelectorAll('.ds-dock-item[data-view="overview"], .ds-dock-item[data-view="speed"]').forEach(el => el.style.display = 'none');
+            const nodesDockBtn = document.querySelector('.ds-dock-item[data-view="nodes"]');
+            if (nodesDockBtn && typeof window.switchDsView === 'function') window.switchDsView('nodes', nodesDockBtn);
             const speedView = document.getElementById('view-speed');
             if (speedView) speedView.innerHTML = '<div style="padding:40px;text-align:center;color:var(--text-sec);font-size:14px;">订阅用户无测速与 DNS 权限</div>';
             const setView = document.getElementById('view-settings');
@@ -7567,19 +7567,19 @@ document.addEventListener('keydown', function(e){ if (e.key === 'Escape') closeT
 </script>
 
 <nav class="ds-dock">
-    <button class="ds-dock-item active" onclick="switchDsView('nodes', this)">
-        <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
-        <span>节点</span>
-    </button>
-    <button class="ds-dock-item" onclick="switchDsView('overview', this)">
+    <button class="ds-dock-item active" data-view="overview" onclick="switchDsView('overview', this)">
         <svg viewBox="0 0 24 24"><path d="M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z"/></svg>
         <span>总览</span>
     </button>
-    <button class="ds-dock-item" onclick="switchDsView('speed', this)">
+    <button class="ds-dock-item" data-view="nodes" onclick="switchDsView('nodes', this)">
+        <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
+        <span>节点</span>
+    </button>
+    <button class="ds-dock-item" data-view="speed" onclick="switchDsView('speed', this)">
         <svg viewBox="0 0 24 24"><path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
         <span>测速与DNS</span>
     </button>
-    <button class="ds-dock-item" onclick="switchDsView('settings', this)">
+    <button class="ds-dock-item" data-view="settings" onclick="switchDsView('settings', this)">
         <svg viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.33-.02-.64-.06-.94l2.02-1.58c.18-.14.23-.38.12-.56l-1.89-3.28c-.12-.19-.36-.26-.56-.18l-2.38.96c-.5-.38-1.06-.68-1.66-.88L14.45 3.5c-.04-.2-.2-.34-.4-.34h-3.78c-.2 0-.36.14-.4.34l-.3 2.52c-.6.2-1.16.5-1.66.88l-2.38-.96c-.2-.08-.44-.01-.56.18l-1.89 3.28c-.12.19-.07.42.12.56l2.02 1.58c-.04.3-.06.61-.06.94 0 .33.02.64.06.94l-2.02 1.58c-.18.14-.23.38-.12.56l1.89 3.28c.12.19.36.26.56.18l2.38-.96c.5.38 1.06.68 1.66.88l.3 2.52c.04.2.2.34.4.34h3.78c.2 0 .36-.14.4-.34l.3-2.52c.6-.2 1.16-.5 1.66-.88l2.38.96c.2.08.44.01.56-.18l1.89-3.28c.12-.19.07-.42-.12-.56l-2.02-1.58zM12 15c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3z"/></svg>
         <span>控制面板</span>
     </button>
@@ -8832,7 +8832,7 @@ async function saveNodeWithGlow(payload) {
   document.getElementById('submitBtn').disabled = true;
   closeNodeModal();
   activeModeFilter = ''; document.getElementById('searchNode').value = '';
-  switchDsView('nodes', document.querySelector('.ds-dock-item'));
+  switchDsView('nodes', document.querySelector('.ds-dock-item[data-view="nodes"]'));
   if (document.getElementById('list-grid').style.display === 'none') toggleNodesCollapse();
   await load(preview);
   flow.card = findSavedNodeCard(payload.prefix);
@@ -8858,7 +8858,7 @@ window.addEventListener('pageshow', event => {
 
 </script>
 <template id="ovTpl">
-<div id="view-overview" class="page-view">
+<div id="view-overview" class="page-view active">
   <div class="ov-head"><span>OVERVIEW</span><h1>总览</h1></div>
 
   <div class="card ov-card demo-card" id="ovDemoCard">
@@ -9308,7 +9308,7 @@ window.addEventListener('pageshow', event => {
   }
 
   function ovGoNodes(){
-    var btn = document.querySelector('.ds-dock-item');
+    var btn = document.querySelector('.ds-dock-item[data-view="nodes"]');
     if (btn && typeof window.switchDsView === 'function') window.switchDsView('nodes', btn);
   }
   function ovPingAll(){
@@ -9326,7 +9326,7 @@ window.addEventListener('pageshow', event => {
     var tpl = $('ovTpl');
     if (tpl) anchor.parentNode.insertBefore(tpl.content.cloneNode(true), anchor);
 
-    // 总览入口已放到底部 Dock 的第二个按钮，不再占用顶栏标题或 RTT 胶囊。
+    // 总览入口已放到底部 Dock 的第一个按钮，不再占用顶栏标题或 RTT 胶囊。
 
     bindDemoCompare('ovDemoStage', 'ovDemoHandle', 'ovDemoVideo');
     var _switch = window.switchDsView;
