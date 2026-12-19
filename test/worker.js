@@ -1,5 +1,5 @@
-// VERSION: 4.1.16
-const CURRENT_VERSION = "4.1.16";
+// VERSION: 4.1.17
+const CURRENT_VERSION = "4.1.17";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;

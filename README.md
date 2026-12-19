@@ -1,14 +1,14 @@
 # 𝙈𝙖𝙠𝙠𝙖𝙋𝙖𝙠𝙠𝙖 Emby 反代面板
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v4.1.16-32ade6" alt="version">
+  <img src="https://img.shields.io/badge/version-v4.1.17-32ade6" alt="version">
   <img src="https://img.shields.io/badge/platform-Cloudflare%20Workers-32ade6" alt="platform">
   <img src="https://img.shields.io/badge/storage-D1%20%28SQLite%29-32ade6" alt="storage">
   <img src="https://img.shields.io/badge/panel-%E5%8F%AF%E8%A7%86%E5%8C%96%E9%9D%A2%E6%9D%BF-32ade6" alt="panel">
   <img src="https://img.shields.io/badge/license-AGPL--3.0-32ade6" alt="license">
 </p>
 
-部署在 Cloudflare Workers 上的 Emby 反代节点管理面板：单文件 `worker.js`，登录页 + 管理面板全在里面，复制粘贴即可部署，无需构建。支持多节点管理、多线路容灾、测速与 DNS、流量统计、保号提醒、订阅者只读模式、节点申请审核和三级权限。
+部署在 Cloudflare Workers 上的 Emby 反代节点管理面板：单文件 `worker.js`，登录页 + 管理面板全在里面，复制粘贴即可部署，无需构建。支持全量变量与最小变量两种部署方式、多节点管理、多线路容灾、测速与 DNS、流量统计、保号提醒、订阅者只读模式、节点申请审核和三级权限。
 
 - **频道**：[𝙈𝙖𝙠𝙠𝙖𝙋𝙖𝙠𝙠𝙖’𝙨 𝘾𝙝𝙖𝙣𝙣𝙚𝙡](https://t.me/MakkaPakkaOvO)　**群组**：[𝙈𝙖𝙠𝙠𝙖𝙋𝙖𝙠𝙠𝙖’𝙨 𝙂𝙧𝙤𝙪𝙥](https://t.me/MakkaPakkaGroupO_O)
 - 不懂的进群问，群内回复关键词「教程」看图文教程。
@@ -25,7 +25,24 @@
 1. 控制台 → **Workers & Pages** → **Create** → **Create Worker** → 起名 → **Deploy**。
 2. 左侧 **D1** → **Create database** → 建好后进数据库 → **Bindings** → **Add binding**，变量名必须填 **`DB`**；表会在首次访问时自动创建。
 
-### 2. 配置环境变量（Settings → Variables）
+### 2. 配置变量（Settings → Variables / 登录面板）
+
+支持两种变量部署方式，任选其一；也可以混用。CF 参数以 Worker 环境变量优先于面板 D1 配置。
+
+#### 方式一：最小变量部署（推荐，4.1.17+）
+
+Worker 变量最少只需配置下面两项，并绑定 D1 数据库 `DB`：
+
+| 变量 | 必填 | 说明 |
+|---|---|---|
+| `ADMIN_TOKEN` | ✅ | 管理员密码（最高权限，永远有效，固定只读） |
+| `CF_API_TOKEN` | ✅ | 流量统计 / DNS / 区域调度 / 手动覆盖更新，权限见下 |
+
+其余 CF 参数不需要写在 Worker 变量里：登录面板后到 **账户设置 → 功能检测与 Worker 变量** 填写 `CF_ZONE_ID`、`CF_DOMAIN`、`CF_ACCOUNT_ID`、`CF_WORKER_NAME`，点击「保存面板配置」即可保存到 D1。该区域还会检测当前环境支持哪些功能、缺少哪个变量或权限，并支持「自动发现 CF 信息」。保号通知（Bark / Telegram / Server酱 / 钉钉）也直接在 **账户设置 → 保号通知** 或 **TG 群机器人日报** 中配置，无需额外环境变量。
+
+#### 方式二：全量变量部署（兼容旧部署）
+
+把所需参数全部写进 Cloudflare Worker 环境变量：
 
 | 变量 | 必填 | 说明 |
 |---|---|---|
@@ -33,15 +50,15 @@
 | `CF_API_TOKEN` | 选填 | 流量统计 / DNS / 区域调度 / 手动覆盖更新，权限见下 |
 | `CF_ZONE_ID` | 选填 | 你的域名 Zone ID |
 | `CF_DOMAIN` | 选填 | 反代域名 |
-| `TG_BOT_TOKEN` / `TG_CHAT_ID` | 选填 | 保号提醒推送到 Telegram |
-| `BARK_KEY` / `BARK_LEVEL` | 选填 | 保号提醒推送到 iOS Bark，级别 `active`（默认）/ `timeSensitive` / `critical` / `passive` |
-| `CF_WORKER_NAME` / `CF_ACCOUNT_ID` | 选填 | 手动覆盖更新 Worker 代码时用 |
+| `CF_ACCOUNT_ID` / `CF_WORKER_NAME` | 选填 | 手动覆盖/在线更新 Worker 代码时用 |
+| `TG_BOT_TOKEN` / `TG_CHAT_ID` | 选填 | 保号提醒与 TG 统计推送（旧部署兜底；也可在面板配置） |
+| `SERVERCHAN_KEY` / `DINGTALK_WEBHOOK` | 选填 | Server酱 / 钉钉通知（旧部署兜底；也可在面板配置） |
+
+> **混用与优先级**：已经在 Worker 环境变量里设置的 CF 参数，会在面板「功能检测与 Worker 变量」中显示来源并锁定为灰色只读，面板配置不会覆盖环境变量；未设置的项目可用面板保存到 D1。旧的全量变量部署不需要改配置即可继续使用。
 
 **`CF_API_TOKEN` 权限**：账户 `Workers Scripts: Edit`；区域 `Zone Settings: Read`、`Cache Purge: Purge`、`DNS: Edit`、`Analytics: Read`。账户资源与区域资源都选 Include 对应账号 / 反代域名。
 
 > 不配 `CF_API_TOKEN` 时，流量统计、DNS、区域调度用不了，节点反代、登录、订阅者模式照常。
-
-> **极简配置模式（4.1.16+）**：Worker 变量最少只需 `ADMIN_TOKEN` 和 `CF_API_TOKEN`（并绑定 D1 `DB`），基础反代即可使用。`CF_ZONE_ID` / `CF_DOMAIN` / `CF_ACCOUNT_ID` / `CF_WORKER_NAME` 等参数也可以不写在环境变量里，登录面板后在 **账户设置 → 功能检测与 Worker 变量** 中填写并保存到 D1；该区域会检测当前环境支持哪些功能、缺少哪个变量或权限，并支持自动发现 CF 信息。原有环境变量方式继续兼容且优先级更高：已由 Worker 环境变量设置的项会在面板中显示来源并锁定为灰色只读，面板不会覆盖环境变量。
 
 ### 3. 粘贴代码、绑定域名、登录
 
