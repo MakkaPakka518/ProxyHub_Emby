@@ -1,5 +1,5 @@
-// VERSION: 4.1.17
-const CURRENT_VERSION = "4.1.17";
+// VERSION: 5.0.0
+const CURRENT_VERSION = "5.0.0";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -3124,6 +3124,7 @@ function toSvg(s){
                         <div id="setSec-runtime" class="set-item-body" style="display:none;">
                         <div style="font-size:12px;color:var(--text-sec);line-height:1.7;margin-bottom:10px;">最少只需在 Cloudflare Worker 变量里配置 <b style="color:var(--text);">ADMIN_TOKEN</b> 和 <b style="color:var(--text);">CF_API_TOKEN</b>（并绑定 DB），基础反代即可使用。其余 CF 参数可在下面填写并保存到 D1；<b style="color:var(--text);">Worker 环境变量已设置时对应输入框灰色只读</b>，面板配置不会覆盖环境变量。</div>
                         <div id="runtimeEnvChips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+                        <div style="font-size:12px;color:var(--text-sec);line-height:1.7;margin-top:8px;">不会手动配置变量？可以在下方打开 <a href="/__setup" style="color:inherit;text-decoration:underline;">Global Key 部署向导</a>，自动创建 D1、限定权限的 CF_API_TOKEN、绑定域名路由与 CNAME 并补齐所有变量；Global API Key 仅在部署时使用，不会保存。</div>
                         <div style="font-size:13px;font-weight:600;margin:10px 0 8px;">CF 功能参数 <span style="font-weight:400;color:var(--text-sec);font-size:12px;">（环境变量优先，未设置时读取面板配置）</span></div>
                         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;">
                             <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_ZONE_ID <span id="rtSource-cfZoneId" style="font-size:11px;color:var(--text-faint);"></span>
@@ -3144,6 +3145,7 @@ function toSvg(s){
                             <button class="btn-submit" id="rtSaveBtn" onclick="saveRuntimeConfig()">保存面板配置</button>
                             <button class="btn-ghost" id="rtDiscoverBtn" onclick="discoverRuntimeConfig()">自动发现 CF 信息</button>
                             <button class="btn-ghost" id="rtDetectBtn" onclick="runCapabilityCheck(true)">重新检测</button>
+                            <button class="btn-ghost" onclick="location.href='/__setup'">Global Key 自动补齐</button>
                         </div>
                         <div id="runtimeDiscoverNotes" style="display:none;font-size:12px;color:var(--text-sec);line-height:1.7;margin-top:8px;padding:8px 10px;border:1px dashed var(--border);border-radius:10px;"></div>
                         <div style="font-size:13px;font-weight:600;margin:14px 0 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">功能与变量检测 <span id="runtimeCheckedAt" style="font-weight:400;color:var(--text-sec);font-size:11px;"></span></div>
@@ -22426,9 +22428,1470 @@ function __tgApiRequest(request, sid) {
   return new Request(u.toString(), init);
 }
 
+/* ===================== Global API Key 自动部署向导（普通版） =====================
+   仅新增兼容方式：原有手动部署 / 最小变量 / 全量变量部署完全保留。
+   Global API Key 只用于部署阶段创建 D1、限定权限 CF_API_TOKEN、写入绑定与变量、
+   绑定 Worker 路由并创建 CNAME -> saas.sin.fan，不会保存到 Worker 变量或 D1。
+   ================================================================================= */
+const __SETUP_CF_API = 'https://api.cloudflare.com/client/v4';
+const __SETUP_SAAS_TARGET = 'saas.sin.fan';
+const __SETUP_RUNTIME_KEY = 'runtime_settings_v1';
+
+function __setupJson(obj, status, extraHeaders) {
+  const headers = Object.assign({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  }, extraHeaders || {});
+  return new Response(JSON.stringify(obj), { status: status || 200, headers });
+}
+function __setupHtml(html) {
+  return new Response(html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'same-origin'
+    }
+  });
+}
+function __setupNormDomain(v) {
+  let s = String(v == null ? '' : v).trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
+  if (!s || s.length > 253 || !/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(s) || s.indexOf('..') >= 0) return '';
+  return s;
+}
+function __setupErrorDetail(r, fallback) {
+  if (r && r.data && Array.isArray(r.data.errors)) {
+    const msgs = r.data.errors.map(function (e) { return e && e.message ? String(e.message) : ''; }).filter(Boolean);
+    if (msgs.length) return msgs.join('；');
+  }
+  if (r && r.error) return String(r.error);
+  return fallback || ('HTTP ' + ((r && r.status) || 0));
+}
+async function __setupCfGlobal(email, key, path, opts) {
+  opts = opts || {};
+  const headers = { 'X-Auth-Email': email, 'X-Auth-Key': key };
+  const init = { method: opts.method || 'GET', headers: headers };
+  if (opts.body instanceof FormData) {
+    init.body = opts.body;
+  } else if (opts.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(opts.body);
+  }
+  let res;
+  try {
+    res = await fetch(__SETUP_CF_API + path, init);
+  } catch (e) {
+    return { ok: false, status: 0, data: null, error: (e && e.message) || String(e) };
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) {}
+  return { ok: res.ok, status: res.status, data: data };
+}
+async function __setupCfBearer(token, method, path, body) {
+  const headers = { 'Authorization': 'Bearer ' + token };
+  const init = { method: method || 'GET', headers: headers };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(__SETUP_CF_API + path, init);
+  } catch (e) {
+    return { ok: false, status: 0, data: null, error: (e && e.message) || String(e) };
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) {}
+  return { ok: res.ok, status: res.status, data: data };
+}
+async function __setupCfListAll(email, key, basePath, maxPages) {
+  const list = [];
+  const limit = maxPages || 10;
+  for (let page = 1; page <= limit; page++) {
+    const sep = basePath.indexOf('?') >= 0 ? '&' : '?';
+    const r = await __setupCfGlobal(email, key, basePath + sep + 'page=' + page);
+    if (!r.ok || !r.data || !r.data.success || !Array.isArray(r.data.result)) {
+      return { list: list, error: r };
+    }
+    const rows = r.data.result;
+    for (const row of rows) list.push(row);
+    const info = r.data.result_info || {};
+    const totalPages = Number(info.total_pages || 0);
+    if (totalPages && page >= totalPages) break;
+    if (rows.length === 0) break;
+    if (!totalPages && rows.length < 50) break;
+  }
+  return { list: list, error: null };
+}
+async function __setupVerifyGlobal(email, key) {
+  const r = await __setupCfGlobal(email, key, '/user');
+  if (r.ok && r.data && r.data.success) return { ok: true, user: r.data.result || {} };
+  if (r.status === 401 || r.status === 403 || r.status === 0) {
+    return { ok: false, error: 'Cloudflare 邮箱或 Global API Key 不正确，或该 Key 没有权限' };
+  }
+  return { ok: false, error: __setupErrorDetail(r, '验证 Global API Key 失败') };
+}
+async function __setupStatus(env) {
+  env = env || {};
+  const hasDb = !!env.DB;
+  const hasAdmin = !!env.ADMIN_TOKEN;
+  const hasCf = !!env.CF_API_TOKEN;
+  let domain = __setupNormDomain(env.CF_DOMAIN);
+  let zoneId = String(env.CF_ZONE_ID || '').trim();
+  let accountId = String(env.CF_ACCOUNT_ID || '').trim();
+  let workerName = String(env.CF_WORKER_NAME || '').trim();
+  if (hasDb && (!domain || !zoneId || !accountId || !workerName)) {
+    try {
+      const row = await env.DB.prepare('SELECT value FROM app_config WHERE key = ?').bind(__SETUP_RUNTIME_KEY).first();
+      if (row && row.value) {
+        const raw = JSON.parse(row.value);
+        if (raw && typeof raw === 'object') {
+          if (!domain) domain = __setupNormDomain(raw.cfDomain);
+          if (!zoneId) zoneId = String(raw.cfZoneId || '').trim();
+          if (!accountId) accountId = String(raw.cfAccountId || '').trim();
+          if (!workerName) workerName = String(raw.cfWorkerName || '').trim();
+        }
+      }
+    } catch (e) {}
+  }
+  const missing = [];
+  if (!hasAdmin) missing.push('面板访问密码（ADMIN_TOKEN）');
+  if (!hasDb) missing.push('D1 数据库绑定（DB）');
+  if (!hasCf) missing.push('CF_API_TOKEN');
+  if (!domain) missing.push('绑定域名（CF_DOMAIN）');
+  return {
+    hasDb: hasDb,
+    hasAdmin: hasAdmin,
+    hasCf: hasCf,
+    domain: domain,
+    zoneId: zoneId,
+    accountId: accountId,
+    workerName: workerName,
+    complete: missing.length === 0,
+    missing: missing
+  };
+}
+async function __setupVerifyGlobalOrThrow(email, key) {
+  const v = await __setupVerifyGlobal(email, key);
+  if (!v.ok) throw new Error(v.error || 'Global API Key 验证失败');
+  return v.user || {};
+}
+async function __setupEnsureD1(env, email, key, accountId, workerName, existingBindings) {
+  const dbBindings = (existingBindings || []).filter(function (b) { return b && b.name === 'DB'; });
+  if (dbBindings.length) {
+    const b = dbBindings[0];
+    if (b.type !== 'd1') throw new Error('Worker 已存在名为 DB 的非 D1 绑定，请先在 Cloudflare 后台处理该绑定');
+    return { id: b.id || b.database_id || '', action: 'kept' };
+  }
+  if (env && env.DB) throw new Error('当前 Worker 已绑定 DB，但无法读取它的 D1 绑定信息，已中止以免覆盖现有数据库绑定');
+  const dbName = ('emby-proxy-' + String(workerName || 'worker')).slice(0, 63).replace(/-+$/, '');
+  const lr = await __setupCfListAll(email, key, '/accounts/' + encodeURIComponent(accountId) + '/d1/database?per_page=100', 5);
+  if (lr.error) throw new Error('读取 D1 数据库列表失败：' + __setupErrorDetail(lr.error, '未知错误'));
+  let found = null;
+  for (const d of lr.list) {
+    if (d && String(d.name || '') === dbName) { found = d; break; }
+  }
+  let id = found ? (found.uuid || found.id || found.database_id || '') : '';
+  let action = 'reused';
+  if (!id) {
+    const cr = await __setupCfGlobal(email, key, '/accounts/' + encodeURIComponent(accountId) + '/d1/database', {
+      method: 'POST',
+      body: { name: dbName }
+    });
+    if (!cr.ok || !cr.data || !cr.data.success) {
+      throw new Error('创建 D1 数据库失败：' + __setupErrorDetail(cr, '未知错误'));
+    }
+    const res = cr.data.result || {};
+    id = res.uuid || res.id || res.database_id || '';
+    action = 'created';
+  }
+  if (!id) throw new Error('创建 D1 数据库成功，但响应中缺少数据库 ID');
+  return { id: id, name: dbName, action: action };
+}
+function __setupNormPermissionName(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+function __setupScopeMatches(g, scope) {
+  const scopes = Array.isArray(g && g.scopes) ? g.scopes.map(function (x) { return String(x).toLowerCase(); }) : [];
+  if (!scopes.length) return true;
+  if (scope === 'zone') return scopes.some(function (x) { return x.indexOf('account.zone') >= 0; });
+  return scopes.some(function (x) { return x === 'com.cloudflare.api.account' || /(^|\.)account$/.test(x); });
+}
+
+async function __setupLookupPermissionGroup(email, key, names, scope) {
+  let lastError = null;
+  for (let i = 0; i < names.length; i++) {
+    const raw = names[i];
+    const path = '/user/tokens/permission_groups?per_page=50&name=' + encodeURIComponent(raw);
+    let r;
+    try {
+      r = await __setupCfGlobal(email, key, path);
+    } catch (e) {
+      lastError = { error: (e && e.message) || String(e) };
+      continue;
+    }
+    if (!r.ok || !r.data || !r.data.success || !Array.isArray(r.data.result)) {
+      lastError = r;
+      continue;
+    }
+    const wanted = __setupNormPermissionName(raw);
+    for (let j = 0; j < r.data.result.length; j++) {
+      const g = r.data.result[j];
+      if (g && g.id && g.name && __setupNormPermissionName(g.name) === wanted && __setupScopeMatches(g, scope)) {
+        return { group: g, error: null };
+      }
+    }
+  }
+  return { group: null, error: lastError };
+}
+
+async function __setupCreateScopedToken(email, key, accountId, zoneId, workerName) {
+  const required = [
+    ['Workers Scripts 写入', ['Workers Scripts Write', 'Workers Scripts Edit'], 'account'],
+    ['Zone 读取', ['Zone Read'], 'zone'],
+    ['Zone Settings 读取', ['Zone Settings Read'], 'zone'],
+    ['Cache Purge', ['Cache Purge Purge', 'Cache Purge'], 'zone'],
+    ['DNS 写入', ['DNS Edit', 'DNS Write'], 'zone'],
+    ['Analytics 读取', ['Analytics Read', 'Zone Analytics Read'], 'zone']
+  ];
+  const accountPerms = [];
+  const zonePerms = [];
+  const missing = [];
+  const pickedNames = [];
+  let lastApiError = null;
+  for (let i = 0; i < required.length; i++) {
+    const spec = required[i];
+    const found = await __setupLookupPermissionGroup(email, key, spec[1], spec[2]);
+    if (!found.group) {
+      missing.push(spec[0]);
+      if (found.error && !lastApiError) lastApiError = found.error;
+      continue;
+    }
+    if (spec[2] === 'account') accountPerms.push(found.group); else zonePerms.push(found.group);
+    pickedNames.push(found.group.name);
+  }
+  if (missing.length) {
+    const extra = lastApiError ? '（' + __setupErrorDetail(lastApiError, '读取权限组失败') + '）' : '';
+    throw new Error('未能在 Cloudflare 权限组中找到：' + missing.join('、') + extra + '；请确认 Global API Key 属于账号所有者且账号权限完整');
+  }
+  const routesFound = await __setupLookupPermissionGroup(email, key, ['Workers Routes Write', 'Workers Routes Edit'], 'zone');
+  if (routesFound.group) {
+    zonePerms.push(routesFound.group);
+    pickedNames.push(routesFound.group.name);
+  }
+  function pg(g) { return { id: g.id, meta: {} }; }
+  const policies = [];
+  if (accountPerms.length) {
+    const res = {};
+    res['com.cloudflare.api.account.' + accountId] = '*';
+    policies.push({ effect: 'allow', resources: res, permission_groups: accountPerms.map(pg) });
+  }
+  if (zonePerms.length) {
+    const res = {};
+    res['com.cloudflare.api.account.zone.' + zoneId] = '*';
+    policies.push({ effect: 'allow', resources: res, permission_groups: zonePerms.map(pg) });
+  }
+  const tokenName = ('EmbyProxy-' + String(workerName || 'Worker') + '-' + Date.now().toString(36)).slice(0, 120);
+  const cr = await __setupCfGlobal(email, key, '/user/tokens', {
+    method: 'POST',
+    body: { name: tokenName, policies: policies }
+  });
+  if (!cr.ok || !cr.data || !cr.data.success) {
+    throw new Error('创建 CF_API_TOKEN 失败：' + __setupErrorDetail(cr, '未知错误'));
+  }
+  const result = cr.data.result;
+  const token = typeof result === 'string' ? result : (result && (result.value || result.token || result.secret || result.api_token || ''));
+  if (!token) throw new Error('创建 CF_API_TOKEN 成功，但响应中缺少令牌值');
+  let verified = false;
+  let lastDetail = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const vr = await __setupCfBearer(token, 'GET', '/user/tokens/verify');
+    const status = vr && vr.ok && vr.data && vr.data.success && vr.data.result ? String(vr.data.result.status || '').toLowerCase() : '';
+    if (status === 'active') { verified = true; break; }
+    lastDetail = __setupErrorDetail(vr, 'Token 状态未激活');
+    await new Promise(function (resolve) { setTimeout(resolve, 400); });
+  }
+  if (!verified) throw new Error('自动生成的 CF_API_TOKEN 校验失败：' + lastDetail);
+  return { token: token, tokenId: (result && result.id) || '', permissions: pickedNames };
+}
+function __setupMergeBindings(env, existingBindings, overrides) {
+  const byName = new Map();
+  const existingNames = new Set();
+  const missingSecrets = [];
+  for (const b of (existingBindings || [])) {
+    if (!b || !b.name || !b.type) continue;
+    existingNames.add(b.name);
+    if (b.type === 'secret_text') {
+      const val = env ? env[b.name] : undefined;
+      if (typeof val === 'string') byName.set(b.name, { type: 'secret_text', name: b.name, text: val });
+      else missingSecrets.push(b.name);
+    } else if (b.type === 'plain_text') {
+      const val = env && typeof env[b.name] === 'string' ? env[b.name] : (b.text == null ? '' : String(b.text));
+      byName.set(b.name, { type: 'plain_text', name: b.name, text: val });
+    } else if (b.type === 'inherited' || b.type === 'inherit') {
+      continue;
+    } else if (b.type === 'd1') {
+      const id = b.id || b.database_id;
+      if (id) byName.set(b.name, { type: 'd1', name: b.name, id: id });
+    } else {
+      byName.set(b.name, Object.assign({}, b));
+    }
+  }
+  for (const k in (env || {})) {
+    if (typeof env[k] !== 'string') continue;
+    if (byName.has(k)) continue;
+    if (overrides && overrides.vars && Object.prototype.hasOwnProperty.call(overrides.vars, k)) continue;
+    if (overrides && overrides.secrets && Object.prototype.hasOwnProperty.call(overrides.secrets, k)) continue;
+    const isSecret = existingNames.has(k) || /(TOKEN|SECRET|PASS|KEY)/i.test(k);
+    byName.set(k, { type: isSecret ? 'secret_text' : 'plain_text', name: k, text: env[k] });
+  }
+  const vars = (overrides && overrides.vars) || {};
+  for (const k in vars) {
+    if (vars[k] === undefined || vars[k] === null) continue;
+    byName.set(k, { type: 'plain_text', name: k, text: String(vars[k]) });
+  }
+  const secrets = (overrides && overrides.secrets) || {};
+  for (const k in secrets) {
+    if (secrets[k] === undefined || secrets[k] === null || secrets[k] === '') continue;
+    byName.set(k, { type: 'secret_text', name: k, text: String(secrets[k]) });
+  }
+  const out = [];
+  for (const b of byName.values()) {
+    if (!b || !b.name || !b.type) continue;
+    if (b.type === 'd1' && !b.id) continue;
+    out.push(b);
+  }
+  return { bindings: out, missingSecrets: missingSecrets };
+}
+async function __setupFetchBindings(email, key, accountId, workerName) {
+  const base = '/accounts/' + encodeURIComponent(accountId) + '/workers/scripts/' + encodeURIComponent(workerName);
+  let r = await __setupCfGlobal(email, key, base + '/bindings');
+  if (r.ok && r.data && r.data.success && Array.isArray(r.data.result)) return r.data.result;
+  r = await __setupCfGlobal(email, key, base + '/settings');
+  if (r.ok && r.data && r.data.success && r.data.result && Array.isArray(r.data.result.bindings)) {
+    return r.data.result.bindings;
+  }
+  throw new Error('无法读取当前 Worker 的绑定列表，已中止以免覆盖现有变量：' + __setupErrorDetail(r, '未知错误'));
+}
+async function __setupResolveWorker(env, email, key, accountId, zoneId, hostname, preferred) {
+  const lr = await __setupCfListAll(email, key, '/accounts/' + encodeURIComponent(accountId) + '/workers/scripts?per_page=50', 5);
+  if (lr.error) throw new Error('读取 Worker 列表失败：' + __setupErrorDetail(lr.error, '未知错误'));
+  const scripts = [];
+  for (const s of lr.list) {
+    const id = String((s && (s.id || s.name || s.script_name)) || '').trim();
+    if (id && scripts.indexOf(id) < 0) scripts.push(id);
+  }
+  if (!scripts.length) throw new Error('所选账号下没有读取到 Worker，请确认 Global API Key 与所选域名属于同一个账号');
+  const host = String(hostname || '').trim().toLowerCase().replace(/:\d+$/, '');
+  let detected = '';
+  const wm = host.match(/^([a-z0-9-]+)\.[a-z0-9-]+\.workers\.dev$/i);
+  if (wm && scripts.indexOf(wm[1]) >= 0) detected = wm[1];
+  if (!detected) {
+    const rr = await __setupCfListAll(email, key, '/zones/' + encodeURIComponent(zoneId) + '/workers/routes', 5);
+    if (!rr.error) {
+      for (const rt of rr.list) {
+        const pat = String((rt && rt.pattern) || '').toLowerCase();
+        const sc = String((rt && rt.script) || '');
+        if (!sc || scripts.indexOf(sc) < 0) continue;
+        const bare = pat.replace(/\/\*$/, '').replace(/^\*\./, '');
+        if (pat === host || pat === host + '/*' || bare === host || (pat.indexOf('*.') === 0 && host.endsWith(pat.slice(1).replace(/\/\*$/, '')))) {
+          detected = sc;
+          break;
+        }
+      }
+    }
+  }
+  if (!detected && scripts.length === 1) detected = scripts[0];
+  const pref = String(preferred || '').trim();
+  if (pref) {
+    if (scripts.indexOf(pref) < 0) throw new Error('Worker 名称 “' + pref + '” 不在所选账号的 Worker 列表中');
+    return { workerName: pref, detected: pref, scripts: scripts };
+  }
+  if (detected) return { workerName: detected, detected: detected, scripts: scripts };
+  const envName = env && env.CF_WORKER_NAME ? String(env.CF_WORKER_NAME).trim() : '';
+  if (envName && scripts.indexOf(envName) >= 0) return { workerName: envName, detected: envName, scripts: scripts };
+  return { workerName: '', detected: '', scripts: scripts };
+}
+async function __setupGetCompat(email, key, accountId, workerName) {
+  let date = '', flags = [], placement = null;
+  const sr = await __setupCfGlobal(email, key, '/accounts/' + encodeURIComponent(accountId) + '/workers/services/' + encodeURIComponent(workerName));
+  try {
+    if (sr.ok && sr.data && sr.data.success && sr.data.result) {
+      const info = (sr.data.result.default_environment && sr.data.result.default_environment.script) || sr.data.result.script || null;
+      if (info) {
+        if (info.compatibility_date) date = String(info.compatibility_date);
+        if (Array.isArray(info.compatibility_flags)) flags = info.compatibility_flags.slice();
+        if (info.placement) placement = info.placement;
+      }
+    }
+  } catch (e) {}
+  if (!date) {
+    const tr = await __setupCfGlobal(email, key, '/accounts/' + encodeURIComponent(accountId) + '/workers/scripts/' + encodeURIComponent(workerName) + '/settings');
+    try {
+      if (tr.ok && tr.data && tr.data.success && tr.data.result) {
+        const res = tr.data.result;
+        if (res.compatibility_date) date = String(res.compatibility_date);
+        if (Array.isArray(res.compatibility_flags) && !flags.length) flags = res.compatibility_flags.slice();
+        if (res.placement && !placement) placement = res.placement;
+      }
+    } catch (e) {}
+  }
+  return { date: date || '2024-09-23', flags: flags, placement: placement };
+}
+function __setupLooksLikeWorkerScript(code) {
+  if (typeof code !== 'string') return false;
+  const t = code.replace(/^\uFEFF/, '').trimStart();
+  if (t.length < 64) return false;
+  if (t.indexOf('__setupHandle') < 0) return false;
+  if (t.indexOf('export default') < 0) return false;
+  if (t[0] === '{' || t[0] === '[' || t[0] === '"' || t[0] === '[' || t.indexOf('--') === 0) return false;
+  return true;
+}
+
+function __setupPickScriptFromJson(v) {
+  if (typeof v === 'string') return v;
+  if (!v || typeof v !== 'object') return '';
+  const keys = ['result', 'script', 'content', 'code', 'value', 'body', 'worker', 'main_module'];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (Object.prototype.hasOwnProperty.call(v, k)) {
+      const got = __setupPickScriptFromJson(v[k]);
+      if (got) return got;
+    }
+  }
+  return '';
+}
+
+function __setupParseJsonScript(text) {
+  const t = String(text || '').replace(/^\uFEFF/, '').trim();
+  if (!t) return '';
+  const c = t[0];
+  if (c !== '{' && c !== '[' && c !== '"') return '';
+  try {
+    const parsed = JSON.parse(t);
+    return __setupPickScriptFromJson(parsed);
+  } catch (e) {
+    return '';
+  }
+}
+
+function __setupParseMultipartScript(text, contentType) {
+  const raw = String(text || '');
+  if (!raw) return '';
+  let boundary = '';
+  const m = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(String(contentType || ''));
+  if (m) boundary = m[1] || m[2] || '';
+  if (!boundary) {
+    const firstLine = raw.split(/\r?\n/)[0] || '';
+    if (firstLine.indexOf('--') === 0) boundary = firstLine.slice(2).trim();
+  }
+  if (!boundary) return '';
+  const parts = raw.split('--' + boundary);
+  const candidates = [];
+  for (let i = 0; i < parts.length; i++) {
+    let part = parts[i];
+    if (!part || part === '--' || part.replace(/\s/g, '') === '--') continue;
+    part = part.replace(/^\r?\n/, '');
+    const sep = part.search(/\r?\n\r?\n/);
+    if (sep < 0) continue;
+    const headers = part.slice(0, sep);
+    let body = part.slice(sep).replace(/^\r?\n\r?\n/, '');
+    if (body.slice(-2) === '\r\n') body = body.slice(0, -2);
+    else if (body.slice(-1) === '\n') body = body.slice(0, -1);
+    const h = headers.toLowerCase();
+    const looksJs = /filename\s*=\s*"?[^";\r\n]+\.(?:js|mjs)\b/.test(h) ||
+      /content-type\s*:\s*(?:application|text)\/(?:javascript|ecmascript|x-javascript)/.test(h) ||
+      h.indexOf('name="worker.js"') >= 0 || h.indexOf("name='worker.js'") >= 0;
+    if (looksJs || body.indexOf('__setupHandle') >= 0) candidates.push(body);
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    if (__setupLooksLikeWorkerScript(candidates[i])) return candidates[i].replace(/^\uFEFF/, '');
+  }
+  return '';
+}
+
+function __setupExtractWorkerScript(text, contentType) {
+  if (!text) return '';
+  if (__setupLooksLikeWorkerScript(text)) return String(text).replace(/^\uFEFF/, '');
+  const fromJson = __setupParseJsonScript(text);
+  if (fromJson && __setupLooksLikeWorkerScript(fromJson)) return fromJson.replace(/^\uFEFF/, '');
+  const fromMultipart = __setupParseMultipartScript(text, contentType);
+  if (fromMultipart && __setupLooksLikeWorkerScript(fromMultipart)) return fromMultipart.replace(/^\uFEFF/, '');
+  return '';
+}
+
+async function __setupDownloadScript(email, key, accountId, workerName) {
+  const basePath = '/accounts/' + encodeURIComponent(accountId) + '/workers/scripts/' + encodeURIComponent(workerName);
+  const headers = {
+    'X-Auth-Email': email,
+    'X-Auth-Key': key,
+    'Accept': 'application/javascript, text/javascript, */*'
+  };
+  const candidates = [basePath, basePath + '/content/v2', basePath + '/content'];
+  const labels = ['Download Worker', '/content/v2', '/content'];
+  const failures = [];
+  for (let i = 0; i < candidates.length; i++) {
+    const path = candidates[i];
+    const label = labels[i];
+    let res;
+    try {
+      res = await fetch(__SETUP_CF_API + path, { headers: headers });
+    } catch (e) {
+      failures.push(label + '：' + ((e && e.message) || e));
+      continue;
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      failures.push(label + ' HTTP ' + res.status);
+      continue;
+    }
+    const contentType = res.headers.get('content-type') || '';
+    const script = __setupExtractWorkerScript(text, contentType);
+    if (script) return script;
+    const preview = String(text || '').trim().slice(0, 40).replace(/\s+/g, ' ');
+    failures.push(label + ' 返回内容不是有效的 worker.js（' + (preview || '空内容') + '）');
+  }
+  throw new Error('读取当前线上脚本失败（' + failures.join('；') + '）');
+}
+
+async function __setupUploadScript(email, key, accountId, workerName, bindings, options) {
+  options = options || {};
+  const basePath = '/accounts/' + encodeURIComponent(accountId) + '/workers/scripts/' + encodeURIComponent(workerName);
+  const authHeaders = { 'X-Auth-Email': email, 'X-Auth-Key': key };
+  const code = await __setupDownloadScript(email, key, accountId, workerName);
+  const compat = await __setupGetCompat(email, key, accountId, workerName);
+  const flags = Array.isArray(compat.flags) ? compat.flags.slice() : [];
+  if (flags.indexOf('nodejs_compat') < 0) flags.push('nodejs_compat');
+  const metadata = {
+    main_module: 'worker.js',
+    bindings: bindings,
+    compatibility_date: compat.date || '2024-09-23',
+    compatibility_flags: flags
+  };
+  if (compat.placement && compat.placement.mode === 'smart') metadata.placement = compat.placement;
+  if (options.keepBindings && options.keepBindings.length) metadata.keep_bindings = options.keepBindings;
+  const fd = new FormData();
+  fd.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }), 'metadata.json');
+  fd.append('worker.js', new Blob([code], { type: 'application/javascript+module' }), 'worker.js');
+  let putRes;
+  try {
+    putRes = await fetch(__SETUP_CF_API + basePath, { method: 'PUT', headers: authHeaders, body: fd });
+  } catch (e) {
+    throw new Error('重新上传 Worker 失败：' + ((e && e.message) || e));
+  }
+  let data = null;
+  try { data = await putRes.json(); } catch (e) {}
+  if (!putRes.ok || !data || !data.success) {
+    throw new Error('重新上传 Worker 失败：' + __setupErrorDetail({ status: putRes.status, data: data }, 'HTTP ' + putRes.status));
+  }
+  return { size: code.length, bindingCount: bindings.length };
+}
+async function __setupEnsureRoute(email, key, zoneId, workerName, fqdn) {
+  const pattern = fqdn + '/*';
+  const lr = await __setupCfListAll(email, key, '/zones/' + encodeURIComponent(zoneId) + '/workers/routes', 5);
+  if (lr.error) throw new Error('读取 Worker 路由失败：' + __setupErrorDetail(lr.error, '未知错误'));
+  let existing = null;
+  for (const rt of lr.list) {
+    if (rt && String(rt.pattern || '').toLowerCase() === pattern) { existing = rt; break; }
+  }
+  if (existing) {
+    if (existing.script === workerName) return { pattern: pattern, action: 'kept' };
+    const ur = await __setupCfGlobal(email, key, '/zones/' + encodeURIComponent(zoneId) + '/workers/routes/' + encodeURIComponent(existing.id), {
+      method: 'PUT',
+      body: { pattern: pattern, script: workerName }
+    });
+    if (!ur.ok || !ur.data || !ur.data.success) throw new Error('更新 Worker 路由失败：' + __setupErrorDetail(ur, '未知错误'));
+    return { pattern: pattern, action: 'updated' };
+  }
+  const cr = await __setupCfGlobal(email, key, '/zones/' + encodeURIComponent(zoneId) + '/workers/routes', {
+    method: 'POST',
+    body: { pattern: pattern, script: workerName }
+  });
+  if (!cr.ok || !cr.data || !cr.data.success) throw new Error('创建 Worker 路由失败：' + __setupErrorDetail(cr, '未知错误'));
+  return { pattern: pattern, action: 'created' };
+}
+async function __setupEnsureDns(email, key, zoneId, fqdn) {
+  const lr = await __setupCfListAll(email, key, '/zones/' + encodeURIComponent(zoneId) + '/dns_records?name=' + encodeURIComponent(fqdn) + '&per_page=100', 5);
+  if (lr.error) throw new Error('读取 DNS 记录失败：' + __setupErrorDetail(lr.error, '未知错误'));
+  const same = [];
+  for (const r of lr.list) {
+    if (r && String(r.name || '').toLowerCase() === fqdn) same.push(r);
+  }
+  const cname = same.find(function (r) { return String(r.type || '').toUpperCase() === 'CNAME'; });
+  if (same.length && !cname) {
+    throw new Error('DNS 已存在同名 ' + same[0].type + ' 记录，请更换前缀或先在 Cloudflare 删除该记录');
+  }
+  const body = { type: 'CNAME', name: fqdn, content: __SETUP_SAAS_TARGET, ttl: 1, proxied: true };
+  if (cname) {
+    if (String(cname.content || '').toLowerCase() === __SETUP_SAAS_TARGET && cname.proxied === true) {
+      return { action: 'kept', name: fqdn, target: __SETUP_SAAS_TARGET };
+    }
+    const ur = await __setupCfGlobal(email, key, '/zones/' + encodeURIComponent(zoneId) + '/dns_records/' + encodeURIComponent(cname.id), {
+      method: 'PUT',
+      body: body
+    });
+    if (!ur.ok || !ur.data || !ur.data.success) throw new Error('更新 DNS CNAME 记录失败：' + __setupErrorDetail(ur, '未知错误'));
+    return { action: 'updated', name: fqdn, target: __SETUP_SAAS_TARGET };
+  }
+  const cr = await __setupCfGlobal(email, key, '/zones/' + encodeURIComponent(zoneId) + '/dns_records', {
+    method: 'POST',
+    body: body
+  });
+  if (!cr.ok || !cr.data || !cr.data.success) throw new Error('创建 DNS CNAME 记录失败：' + __setupErrorDetail(cr, '未知错误'));
+  return { action: 'created', name: fqdn, target: __SETUP_SAAS_TARGET };
+}
+const __setupJobs = new Map();
+const __setupJobCacheBase = 'https://setup-job-cache.internal/';
+
+function __setupJobId() {
+  try {
+    if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+      return 'sj_' + crypto.randomUUID().replace(/-/g, '');
+    }
+  } catch (e) {}
+  return 'sj_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 8);
+}
+
+function __setupNewJob() {
+  const defs = [
+    ['verify', '验证 Global API Key'],
+    ['zone', '读取域名信息'],
+    ['worker', '识别当前 Worker'],
+    ['bindings', '读取现有绑定'],
+    ['d1', 'D1 数据库'],
+    ['token', '自动创建并校验限定权限 CF_API_TOKEN'],
+    ['upload', '写入 Worker 绑定并重新部署'],
+    ['route', '绑定 Worker 路由'],
+    ['dns', '创建 DNS CNAME -> saas.sin.fan']
+  ];
+  const steps = defs.map(function (d) { return { key: d[0], label: d[1], status: 'pending', detail: '' }; });
+  const now = Date.now();
+  return {
+    id: __setupJobId(),
+    status: 'running',
+    createdAt: now,
+    updatedAt: now,
+    stage: 'queued',
+    stageLabel: '准备执行',
+    progress: 0,
+    steps: steps,
+    logs: ['后台任务已创建，开始在 Cloudflare 后台执行…'],
+    error: '',
+    result: null
+  };
+}
+
+async function __setupJobCachePut(job) {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.default) {
+      await caches.default.put(
+        new Request(__setupJobCacheBase + job.id),
+        new Response(JSON.stringify(job), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=86400' }
+        })
+      );
+    }
+  } catch (e) {}
+}
+
+async function __setupJobCacheGet(id) {
+  try {
+    if (typeof caches !== 'undefined' && caches && caches.default) {
+      const res = await caches.default.match(new Request(__setupJobCacheBase + id));
+      if (res) return await res.json();
+    }
+  } catch (e) {}
+  return null;
+}
+
+async function __setupD1SaveJob(rt, job) {
+  if (!rt || !rt.accountId || !rt.d1Id) return;
+  const base = '/accounts/' + encodeURIComponent(rt.accountId) + '/d1/database/' + encodeURIComponent(rt.d1Id) + '/query';
+  try {
+    if (!rt.tableReady) {
+      const cr = await __setupCfGlobal(rt.email, rt.key, base, {
+        method: 'POST',
+        body: { sql: 'CREATE TABLE IF NOT EXISTS app_config (key TEXT PRIMARY KEY, value TEXT)' }
+      });
+      if (cr && cr.ok && cr.data && cr.data.success) rt.tableReady = true;
+    }
+    if (!rt.tableReady) return;
+    await __setupCfGlobal(rt.email, rt.key, base, {
+      method: 'POST',
+      body: { sql: 'INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)', params: ['setup_job:' + job.id, JSON.stringify(job)] }
+    });
+  } catch (e) {}
+}
+
+function __setupTouchJob(job) {
+  job.updatedAt = Date.now();
+  __setupJobs.set(job.id, job);
+}
+
+async function __setupPersistJob(job, rt) {
+  __setupTouchJob(job);
+  await Promise.all([
+    __setupJobCachePut(job),
+    __setupD1SaveJob(rt && rt.d1, job)
+  ]);
+}
+
+async function __setupSaveJob(job, rt) {
+  __setupTouchJob(job);
+}
+
+async function __setupGetJob(env, id) {
+  const mem = __setupJobs.get(id);
+  if (mem) return mem;
+  if (env && env.DB) {
+    try {
+      const row = await env.DB.prepare('SELECT value FROM app_config WHERE key = ?').bind('setup_job:' + id).first();
+      if (row && row.value) {
+        const parsed = JSON.parse(row.value);
+        if (parsed && parsed.id === id) return parsed;
+      }
+    } catch (e) {}
+  }
+  const cached = await __setupJobCacheGet(id);
+  if (cached && cached.id === id) return cached;
+  return null;
+}
+
+async function __setupDeploy(request, env, ctx) {
+  let body;
+  try { body = await request.json(); } catch (e) { return __setupJson({ success: false, error: '请求格式不正确' }, 400); }
+  const email = String(body.email || '').trim();
+  const key = String(body.apiKey || body.key || '').trim();
+  const zoneId = String(body.zoneId || '').trim().toLowerCase();
+  const prefix = String(body.prefix || '').trim().toLowerCase();
+  const password = String(body.password || '').trim();
+  const password2 = String(body.password2 || '').trim();
+  const workerInput = String(body.workerName || '').trim();
+  if (!/^[^\s@]+@[^\s@]+$/.test(email)) return __setupJson({ success: false, error: '请填写有效的 Cloudflare 账号邮箱' }, 400);
+  if (key.length < 20) return __setupJson({ success: false, error: '请填写有效的 Global API Key' }, 400);
+  if (!/^[a-f0-9]{32}$/.test(zoneId)) return __setupJson({ success: false, error: '请选择要绑定的域名' }, 400);
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(prefix)) {
+    return __setupJson({ success: false, error: '前缀只能填写一段字母/数字/短横线（例如 emby），不要带点或多个层级' }, 400);
+  }
+  const st = await __setupStatus(env);
+  if (!st.hasAdmin && !password) return __setupJson({ success: false, error: '请设置面板访问密码' }, 400);
+  if (password) {
+    if (password.length < 6 || password.length > 128) return __setupJson({ success: false, error: '面板访问密码长度需为 6–128 位' }, 400);
+    if (password !== password2) return __setupJson({ success: false, error: '两次输入的面板访问密码不一致' }, 400);
+  }
+  const job = __setupNewJob();
+  const host = new URL(request.url).host;
+  __setupJobs.set(job.id, job);
+  await __setupJobCachePut(job);
+  const task = __setupRunDeployJob(job.id, env, {
+    email: email,
+    key: key,
+    zoneId: zoneId,
+    prefix: prefix,
+    password: password,
+    workerInput: workerInput,
+    host: host
+  }, {}, st);
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(task.catch(function () {}));
+  } else {
+    task.catch(function () {});
+  }
+  return __setupJson({ success: true, jobId: job.id, status: 'running' });
+}
+
+async function __setupRunDeployJob(jobId, env, params, rt, st) {
+  const job = __setupJobs.get(jobId);
+  if (!job) return;
+  const stepByKey = {};
+  for (let i = 0; i < job.steps.length; i++) stepByKey[job.steps[i].key] = job.steps[i];
+  let fqdn = '';
+  let accountId = '';
+  let zoneName = '';
+  let workerName = '';
+  let d1Result = { id: '', action: 'kept' };
+  let routeResult = { pattern: '', action: 'kept' };
+  let dnsResult = { name: '', target: '', action: 'kept' };
+
+  async function updateJob(persist) {
+    const done = job.steps.filter(function (s) { return s.status === 'success'; }).length;
+    job.progress = Math.round((done / job.steps.length) * 100);
+    if (persist) await __setupPersistJob(job, rt);
+    else __setupTouchJob(job);
+  }
+
+  async function runStep(key, fn, opts) {
+    const step = stepByKey[key];
+    if (!step) return await fn();
+    step.status = 'running';
+    step.detail = '';
+    job.stage = key;
+    job.stageLabel = step.label;
+    await updateJob(false);
+    try {
+      const detail = await fn();
+      step.status = 'success';
+      if (detail !== undefined && detail !== null && String(detail)) step.detail = String(detail);
+      job.logs.push(step.label + '：完成' + (step.detail ? '（' + step.detail + '）' : ''));
+      await updateJob(!!(opts && opts.persistAfter));
+      return detail;
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      step.status = 'error';
+      step.detail = msg;
+      job.logs.push(step.label + '：失败（' + msg + '）');
+      throw e;
+    }
+  }
+
+  try {
+    await runStep('verify', async function () {
+      await __setupVerifyGlobalOrThrow(params.email, params.key);
+      return '';
+    });
+
+    await runStep('zone', async function () {
+      const zr = await __setupCfGlobal(params.email, params.key, '/zones/' + encodeURIComponent(params.zoneId));
+      if (!zr.ok || !zr.data || !zr.data.success || !zr.data.result) {
+        throw new Error('读取所选域名信息失败：' + __setupErrorDetail(zr, '未知错误'));
+      }
+      const zone = zr.data.result;
+      zoneName = String(zone.name || '').trim().toLowerCase();
+      if (!zoneName) throw new Error('无法获取所选域名的名称');
+      if (zone.status && String(zone.status).toLowerCase() !== 'active') {
+        throw new Error('所选域名当前状态为 ' + zone.status + '，请先在 Cloudflare 激活该域名');
+      }
+      accountId = String((zone.account && zone.account.id) || '').trim();
+      if (!accountId) throw new Error('无法从所选域名获取 Cloudflare Account ID');
+      if (env && env.CF_ACCOUNT_ID && String(env.CF_ACCOUNT_ID).trim() && String(env.CF_ACCOUNT_ID).trim() !== accountId) {
+        throw new Error('所选域名与当前 Worker 不在同一个 Cloudflare 账号，请选择同一账号下的域名');
+      }
+      fqdn = params.prefix + '.' + zoneName;
+      if (fqdn.length > 253) throw new Error('拼接后的域名过长');
+      return zoneName;
+    });
+
+    await runStep('worker', async function () {
+      const wr = await __setupResolveWorker(env, params.email, params.key, accountId, params.zoneId, params.host, params.workerInput);
+      if (!wr.workerName) {
+        const err = new Error('检测到多个 Worker，无法确定当前 Worker 名称，请选择后重试');
+        err.workerCandidates = wr.scripts;
+        throw err;
+      }
+      workerName = wr.workerName;
+      return workerName;
+    });
+
+    let existingBindings = [];
+    await runStep('bindings', async function () {
+      existingBindings = await __setupFetchBindings(params.email, params.key, accountId, workerName);
+      return '已读取 ' + existingBindings.length + ' 项';
+    });
+
+    await runStep('d1', async function () {
+      d1Result = await __setupEnsureD1(env, params.email, params.key, accountId, workerName, existingBindings);
+      if (d1Result.id) {
+        rt.d1 = { email: params.email, key: params.key, accountId: accountId, d1Id: d1Result.id, tableReady: false };
+      }
+      return d1Result.action === 'created' ? '已创建' : '沿用现有';
+    }, { persistAfter: true });
+
+    let cfApiToken = '';
+    await runStep('token', async function () {
+      if (!st.hasCf) {
+        const tokenInfo = await __setupCreateScopedToken(params.email, params.key, accountId, params.zoneId, workerName);
+        cfApiToken = tokenInfo.token;
+        return '已创建';
+      }
+      cfApiToken = String(env.CF_API_TOKEN || '');
+      return '沿用现有 CF_API_TOKEN';
+    });
+
+    await runStep('upload', async function () {
+      const secrets = { CF_API_TOKEN: cfApiToken };
+      if (params.password) secrets.ADMIN_TOKEN = params.password;
+      const vars = {
+        CF_ACCOUNT_ID: accountId,
+        CF_WORKER_NAME: workerName,
+        CF_ZONE_ID: params.zoneId,
+        CF_DOMAIN: fqdn
+      };
+      const merged = __setupMergeBindings(env, existingBindings, { vars: vars, secrets: secrets });
+      const finalBindings = merged.bindings.slice();
+      if (d1Result.id && !finalBindings.some(function (b) { return b && b.name === 'DB' && b.type === 'd1'; })) {
+        finalBindings.push({ type: 'd1', name: 'DB', id: d1Result.id });
+      }
+      const uploadOpts = {};
+      if (merged.missingSecrets && merged.missingSecrets.length) uploadOpts.keepBindings = ['secret_text'];
+      await __setupUploadScript(params.email, params.key, accountId, workerName, finalBindings, uploadOpts);
+      return '已重新部署';
+    }, { persistAfter: true });
+
+    await runStep('route', async function () {
+      routeResult = await __setupEnsureRoute(params.email, params.key, params.zoneId, workerName, fqdn);
+      return routeResult.pattern + '（' + (routeResult.action === 'kept' ? '已存在' : '已绑定') + '）';
+    }, { persistAfter: true });
+
+    await runStep('dns', async function () {
+      dnsResult = await __setupEnsureDns(params.email, params.key, params.zoneId, fqdn);
+      return dnsResult.name + ' -> ' + dnsResult.target + '（' + (dnsResult.action === 'kept' ? '已存在' : '已创建') + '，已开启代理）';
+    });
+
+    job.status = 'success';
+    job.stage = 'done';
+    job.stageLabel = '部署完成';
+    job.progress = 100;
+    job.result = {
+      domain: fqdn,
+      url: 'https://' + fqdn + '/',
+      accountId: accountId,
+      zoneId: params.zoneId,
+      workerName: workerName,
+      actions: {
+        d1: d1Result.action,
+        token: st.hasCf ? 'kept' : 'created',
+        route: routeResult.action,
+        dns: dnsResult.action
+      }
+    };
+    job.logs.push('全部完成，已绑定域名：' + fqdn);
+    await __setupPersistJob(job, rt);
+  } catch (e) {
+    job.status = 'error';
+    job.stage = 'error';
+    job.stageLabel = '部署失败';
+    job.error = (e && e.message) || String(e);
+    if (e && e.workerCandidates) job.workerCandidates = e.workerCandidates;
+    job.logs.push('部署失败：' + job.error);
+    await __setupPersistJob(job, rt);
+  }
+}
+
+function __setupPageHtml(status) {
+  const stateJson = JSON.stringify(status).replace(/</g, '\\u003c');
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>Emby Proxy 部署向导</title>
+<style>
+:root{color-scheme:dark;--bg:#080b12;--card:#121823;--line:rgba(255,255,255,.09);--text:#f4f7fb;--sub:#9aa7ba;--faint:#68768b;--accent:#63e6be;--accent2:#3b82f6;--bad:#ff7b7b;--ok:#52d68a;--warn:#f6c453}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:radial-gradient(circle at 15% 0%,#15263b 0,transparent 38%),radial-gradient(circle at 90% 12%,#16372f 0,transparent 34%),var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+body{padding:20px 14px 48px}
+.wrap{max-width:720px;margin:0 auto}
+.top{display:flex;align-items:center;gap:12px;margin:6px 2px 18px}
+.logo{width:42px;height:42px;border-radius:13px;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,rgba(99,230,190,.22),rgba(59,130,246,.24));border:1px solid rgba(99,230,190,.28);color:var(--accent);font-size:20px;font-weight:800;flex:0 0 auto}
+h1{font-size:20px;line-height:1.25;margin:0}
+.sub{font-size:12px;color:var(--sub);line-height:1.55;margin-top:3px}
+.banner{border-radius:14px;padding:11px 13px;font-size:12.5px;line-height:1.65;margin-bottom:12px;border:1px solid var(--line);background:rgba(255,255,255,.035)}
+.banner.warn{border-color:rgba(246,196,83,.35);background:rgba(246,196,83,.08);color:#ffe2a1}
+.banner.ok{border-color:rgba(82,214,138,.3);background:rgba(82,214,138,.08);color:#bdf5d0}
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:12px 0 14px}
+.check{display:flex;align-items:center;gap:8px;padding:9px 10px;border:1px solid var(--line);border-radius:11px;background:rgba(255,255,255,.025);font-size:12px;min-width:0}
+.dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--bad);box-shadow:0 0 0 3px rgba(255,123,123,.1)}
+.dot.ok{background:var(--ok);box-shadow:0 0 0 3px rgba(82,214,138,.12)}
+.check span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sub)}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.015));border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px;box-shadow:0 14px 40px rgba(0,0,0,.18);min-width:0}
+.card h2{font-size:14px;margin:0 0 4px;display:flex;align-items:center;gap:8px}
+.num{width:22px;height:22px;border-radius:8px;background:rgba(91,155,255,.16);color:#9ec5ff;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;flex:0 0 auto}
+.help{font-size:11.5px;color:var(--sub);line-height:1.65;margin:2px 0 10px}
+.help a{color:#8fd8ff;text-decoration:underline;text-underline-offset:2px}
+label.f{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--sub);min-width:0;margin-top:8px}
+input,select{width:100%;min-width:0;height:40px;border-radius:10px;border:1px solid rgba(255,255,255,.12);background:rgba(4,7,12,.55);color:var(--text);padding:0 11px;font-size:14px;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus,select:focus{border-color:rgba(99,230,190,.65);box-shadow:0 0 0 3px rgba(99,230,190,.1)}
+input::placeholder{color:#566173}
+.grid2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+button{border:0;border-radius:10px;height:40px;padding:0 14px;font-size:13px;font-weight:650;color:#04110d;background:linear-gradient(135deg,#72edc8,#53c7f0);cursor:pointer;white-space:nowrap}
+button:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{background:rgba(255,255,255,.06);color:var(--text);border:1px solid var(--line)}
+button.full{width:100%;height:46px;margin-top:14px;font-size:14px}
+.preview{margin-top:9px;padding:9px 11px;border:1px dashed rgba(99,230,190,.28);border-radius:10px;font-size:12px;color:#b7f7e2;word-break:break-all;line-height:1.55;background:rgba(99,230,190,.04)}
+.note{font-size:11.5px;color:var(--faint);line-height:1.6;margin-top:8px}
+.msg{display:none;margin-top:10px;border-radius:12px;padding:11px 12px;font-size:12px;line-height:1.65;word-break:break-word}
+.msg.show{display:block}
+.msg.err{border:1px solid rgba(255,123,123,.35);background:rgba(255,123,123,.08);color:#ffc4c4}
+.msg.ok{border:1px solid rgba(82,214,138,.35);background:rgba(82,214,138,.08);color:#c2f7d4}
+.msg.info{border:1px solid rgba(91,155,255,.3);background:rgba(91,155,255,.08);color:#c3ddff}
+.log{margin-top:8px;font-size:11.5px;color:var(--sub);line-height:1.7;white-space:pre-wrap;word-break:break-word}
+.success-title{font-size:16px;font-weight:750;color:#bdf5d0;margin:0 0 6px}
+.linkbox{margin-top:10px;border-radius:11px;border:1px solid var(--line);background:rgba(0,0,0,.25);padding:10px 11px;font-size:12px;word-break:break-all}
+.linkbox a{color:#8fd8ff}
+.progress-head{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--sub);margin-top:12px}
+.progress-bar{height:8px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden;margin-top:6px}
+.progress-bar>div{height:100%;width:0;border-radius:999px;background:linear-gradient(90deg,#63e6be,#3b82f6);transition:width .35s ease}
+.progress-bar>div.ok{background:linear-gradient(90deg,#52d68a,#7ef0aa)}
+.progress-bar>div.err{background:linear-gradient(90deg,#ff7b7b,#ffb26b)}
+.job-steps{margin-top:10px;display:flex;flex-direction:column;gap:5px}
+.job-step{display:flex;align-items:flex-start;gap:8px;font-size:11.5px;color:var(--faint);line-height:1.5}
+.job-step .ji{width:16px;flex:0 0 16px;text-align:center;font-weight:700}
+.job-step.success{color:#a9ebc2}.job-step.success .ji{color:var(--ok)}
+.job-step.running{color:#c3ddff}.job-step.running .ji{color:#7fb6ff}
+.job-step.error{color:#ffc4c4}.job-step.error .ji{color:var(--bad)}
+.job-step .jd{margin-left:auto;text-align:right;color:var(--faint);max-width:52%;word-break:break-word}
+@media (max-width:460px){.grid2{grid-template-columns:1fr}.checks{grid-template-columns:1fr}body{padding-left:10px;padding-right:10px}.card{padding:12px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div class="logo">E</div>
+    <div>
+      <h1>Emby Proxy 部署向导</h1>
+      <div class="sub">Global API Key 仅用于本次部署创建和补齐资源，不会保存到 Worker 变量或数据库。</div>
+    </div>
+  </div>
+
+  <div id="banner" class="banner"></div>
+  <div class="checks" id="checks"></div>
+
+  <div class="card">
+    <h2><span class="num">1</span>Cloudflare 授权</h2>
+    <div class="help">用于自动创建 D1、限定权限的 CF_API_TOKEN、绑定路由和 DNS。可在 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">Cloudflare 控制台 → 我的个人资料 → API 令牌</a> 查看 Global API Key。</div>
+    <div class="grid2">
+      <label class="f">Cloudflare 登录邮箱
+        <input id="email" type="email" autocomplete="username" placeholder="name@example.com">
+      </label>
+      <label class="f">Global API Key
+        <input id="apiKey" type="password" autocomplete="off" placeholder="仅用于本次部署，不保存">
+      </label>
+    </div>
+    <div class="row">
+      <button type="button" class="ghost" id="loadZonesBtn">读取域名列表</button>
+      <span id="authHint" class="note" style="margin:0;"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="num">2</span>面板访问密码</h2>
+    <div class="help" id="passHelp">设置登录面板用的管理员密码（写入 Worker 的 ADMIN_TOKEN）。</div>
+    <div class="grid2">
+      <label class="f">面板访问密码
+        <input id="password" type="password" autocomplete="new-password" placeholder="至少 6 位">
+      </label>
+      <label class="f">确认密码
+        <input id="password2" type="password" autocomplete="new-password" placeholder="再输入一次">
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2><span class="num">3</span>绑定域名</h2>
+    <div class="help">先选择要绑定的主域名，再填写一段前缀。脚本会自动绑定 <b>前缀.域名/*</b> 路由，并创建一条指向 <b>saas.sin.fan</b> 的 CNAME（开启小黄云代理）。</div>
+    <label class="f">选择域名
+      <select id="zoneSelect" disabled><option value="">请先读取域名列表</option></select>
+    </label>
+    <div class="grid2">
+      <label class="f">前缀
+        <input id="prefix" type="text" autocomplete="off" placeholder="例如 emby" maxlength="63">
+      </label>
+      <label class="f">Worker 名称（自动识别）
+        <input id="workerName" type="text" list="workerList" autocomplete="off" placeholder="选择域名后自动识别">
+        <datalist id="workerList"></datalist>
+      </label>
+    </div>
+    <div id="domainPreview" class="preview">选择域名并输入前缀后，这里会显示最终绑定的域名。</div>
+    <div id="workerHint" class="note"></div>
+  </div>
+
+  <div class="card">
+    <button type="button" class="full" id="deployBtn">开始自动创建并绑定</button>
+    <div class="note">会依次完成：创建/复用 D1 → 生成限定权限的 CF_API_TOKEN → 写入 Worker 绑定与变量 → 重新部署 Worker → 绑定路由 → 创建 CNAME。任务提交后在 Cloudflare 后台执行，网络波动、锁屏或关闭页面不会中断；重新打开本页会自动恢复进度。</div>
+    <div id="jobPanel" style="display:none">
+      <div class="progress-head"><span id="jobStage">准备执行</span><span id="jobPct">0%</span></div>
+      <div class="progress-bar"><div id="jobBar"></div></div>
+      <div id="jobSteps" class="job-steps"></div>
+    </div>
+    <div id="msg" class="msg"></div>
+    <div id="logs" class="log"></div>
+  </div>
+</div>
+<script>
+(function(){
+  var STATUS = __SETUP_STATE__;
+  var el = function(id){ return document.getElementById(id); };
+  var zones = [];
+  var busy = false;
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function renderStatus(st){
+    var banner = el('banner');
+    if (st.complete) {
+      banner.className = 'banner ok';
+      banner.innerHTML = '关键配置已齐全，面板可以直接使用。本页面仍可用来修改面板密码、更换绑定域名，或让 Global Key 补齐 CF 变量。';
+    } else {
+      banner.className = 'banner warn';
+      banner.innerHTML = '检测到缺少关键配置，已强制进入部署向导：' + esc((st.missing || []).join('、')) + '。完成后会自动写入并重新部署。';
+    }
+    var items = [
+      ['面板访问密码', st.hasAdmin, st.hasAdmin ? '已设置' : '未设置'],
+      ['D1 DB 绑定', st.hasDb, st.hasDb ? '已绑定' : '未绑定'],
+      ['CF_API_TOKEN', st.hasCf, st.hasCf ? '已配置' : '未配置'],
+      ['绑定域名', !!st.domain, st.domain ? st.domain : '未设置']
+    ];
+    el('checks').innerHTML = items.map(function(it){
+      return '<div class="check"><span class="dot ' + (it[1] ? 'ok' : '') + '"></span><span>' + esc(it[0]) + '：' + esc(it[2]) + '</span></div>';
+    }).join('');
+    if (st.hasAdmin) {
+      el('passHelp').textContent = '面板访问密码已设置：留空保持不变；填写则更新 ADMIN_TOKEN。';
+      el('password').placeholder = '留空保持原密码';
+      el('password2').placeholder = '修改时再输入一次';
+    }
+  }
+  function showMsg(kind, html){
+    var m = el('msg');
+    m.className = 'msg show ' + kind;
+    m.innerHTML = html;
+  }
+  function hideMsg(){ el('msg').className = 'msg'; el('msg').innerHTML = ''; }
+  function setLogs(lines){ el('logs').textContent = (lines || []).join('\\n'); }
+  function updatePreview(){
+    var sel = el('zoneSelect');
+    var z = zones.find(function(x){ return x.id === sel.value; });
+    var p = el('prefix').value.trim().toLowerCase();
+    if (z && p && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(p)) {
+      el('domainPreview').textContent = '最终域名：' + p + '.' + z.name + '（路由 ' + p + '.' + z.name + '/* + CNAME -> saas.sin.fan）';
+    } else if (z) {
+      el('domainPreview').textContent = '已选择域名：' + z.name + '，请输入前缀。';
+    } else {
+      el('domainPreview').textContent = '选择域名并输入前缀后，这里会显示最终绑定的域名。';
+    }
+  }
+  async function post(path, body){
+    var res = await fetch(path, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body || {}) });
+    var data = null;
+    try { data = await res.json(); } catch(e) {}
+    if (!data) data = { success:false, error:'服务器返回异常（HTTP ' + res.status + '）' };
+    return data;
+  }
+  async function loadZones(){
+    if (busy) return;
+    hideMsg();
+    var email = el('email').value.trim();
+    var apiKey = el('apiKey').value.trim();
+    if (!email || !apiKey) { showMsg('err', '请先填写 Cloudflare 邮箱和 Global API Key。'); return; }
+    busy = true; el('loadZonesBtn').disabled = true; el('authHint').textContent = '正在验证并读取域名…';
+    try {
+      var data = await post('/__setup/api/zones', { email:email, apiKey:apiKey });
+      if (!data.success) {
+        el('authHint').textContent = '';
+        showMsg('err', esc(data.error || '读取域名列表失败'));
+        return;
+      }
+      zones = data.zones || [];
+      var sel = el('zoneSelect');
+      sel.innerHTML = '';
+      if (!zones.length) {
+        sel.disabled = true;
+        sel.innerHTML = '<option value="">该账号下没有可用域名</option>';
+        el('authHint').textContent = '没有读取到域名';
+        showMsg('err', '该 Cloudflare 账号下没有可用域名，请先在 Cloudflare 添加域名。');
+        return;
+      }
+      sel.disabled = false;
+      sel.innerHTML = '<option value="">请选择域名</option>' + zones.map(function(z){
+        return '<option value="' + esc(z.id) + '">' + esc(z.name) + (z.accountName ? '（' + esc(z.accountName) + '）' : '') + '</option>';
+      }).join('');
+      var saved = STATUS.zoneId || '';
+      if (saved && zones.some(function(z){ return z.id === saved; })) sel.value = saved;
+      el('authHint').textContent = '已读取 ' + zones.length + ' 个域名';
+      updatePreview();
+      if (sel.value) await loadWorkers();
+    } finally {
+      busy = false; el('loadZonesBtn').disabled = false;
+    }
+  }
+  async function loadWorkers(){
+    var sel = el('zoneSelect');
+    var zoneId = sel.value;
+    el('workerList').innerHTML = '';
+    if (!zoneId) { el('workerHint').textContent = ''; return; }
+    var email = el('email').value.trim();
+    var apiKey = el('apiKey').value.trim();
+    if (!email || !apiKey) return;
+    el('workerHint').textContent = '正在识别当前 Worker…';
+    try {
+      var data = await post('/__setup/api/workers', { email:email, apiKey:apiKey, zoneId:zoneId, host:location.host });
+      if (!data.success) { el('workerHint').textContent = data.error || '识别 Worker 失败'; return; }
+      var list = data.candidates || [];
+      el('workerList').innerHTML = list.map(function(n){ return '<option value="' + esc(n) + '"></option>'; }).join('');
+      if (data.detected) {
+        el('workerName').value = data.detected;
+        el('workerHint').textContent = '已自动识别当前 Worker：' + data.detected;
+      } else if (list.length > 1) {
+        el('workerHint').textContent = '检测到多个 Worker，请在上方选择当前这个 Worker。';
+      } else if (list.length === 1) {
+        el('workerName').value = list[0];
+        el('workerHint').textContent = '已识别账号下唯一 Worker：' + list[0];
+      } else {
+        el('workerHint').textContent = '未读取到 Worker，请确认 Global API Key 的账号与所选域名一致。';
+      }
+    } catch(e) {
+      el('workerHint').textContent = '识别 Worker 失败：' + (e && e.message || e);
+    }
+  }
+  var JOB_KEY = 'emby_setup_active_job';
+  var pollTimer = null;
+  var activeJobId = '';
+  var lastJobStatus = '';
+  function saveJobId(id){ try { localStorage.setItem(JOB_KEY, id); } catch(e) {} }
+  function clearJobId(){ try { localStorage.removeItem(JOB_KEY); } catch(e) {} }
+  function stopPoll(){ if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; } }
+  async function refreshStatus(){
+    try {
+      var res = await fetch('/__setup/api/status', { cache:'no-store' });
+      var data = await res.json();
+      if (data && data.success && data.status) { STATUS = data.status; renderStatus(STATUS); }
+    } catch(e) {}
+  }
+  function renderJob(job){
+    el('jobPanel').style.display = 'block';
+    var pct = (job.progress == null ? 0 : job.progress);
+    el('jobStage').textContent = job.status === 'success' ? '部署完成' : (job.status === 'error' ? '部署失败' : (job.stageLabel || '正在部署…'));
+    el('jobPct').textContent = pct + '%';
+    var bar = el('jobBar');
+    bar.style.width = pct + '%';
+    bar.className = job.status === 'error' ? 'err' : (job.status === 'success' ? 'ok' : '');
+    el('jobSteps').innerHTML = (job.steps || []).map(function(s){
+      var icon = s.status === 'success' ? '✓' : (s.status === 'error' ? '✕' : (s.status === 'running' ? '…' : '○'));
+      var detail = s.detail ? '<span class="jd">' + esc(s.detail) + '</span>' : '';
+      return '<div class="job-step ' + esc(s.status || 'pending') + '"><span class="ji">' + icon + '</span><span>' + esc(s.label) + '</span>' + detail + '</div>';
+    }).join('');
+    setLogs(job.logs || []);
+    if (job.status === 'success' && job.result) {
+      clearJobId();
+      activeJobId = '';
+      var url = job.result.url || ('https://' + (job.result.domain || '') + '/');
+      var domain = job.result.domain || '';
+      showMsg('ok',
+        '<div class="success-title">部署完成</div>' +
+        '域名已绑定：<b>' + esc(domain) + '</b><br>' +
+        'Worker：' + esc(job.result.workerName || '') + '；路由与 CNAME 已就绪。<br>' +
+        '<div class="linkbox">面板地址：<a id="successLink" href="' + esc(url) + '">' + esc(url) + '</a></div>' +
+        '<div class="note">约 4 秒后自动跳转到新域名；如果 DNS 还未生效，可稍后手动打开上面的链接。原 workers.dev 地址之后仍可访问。</div>'
+      );
+      busy = false;
+      el('deployBtn').disabled = false;
+      setTimeout(function(){ location.href = url; }, 4000);
+    } else if (job.status === 'error') {
+      clearJobId();
+      activeJobId = '';
+      busy = false;
+      el('deployBtn').disabled = false;
+      var extra = '';
+      if (job.workerCandidates && job.workerCandidates.length) {
+        extra = '<div style="margin-top:6px;">可选 Worker：' + esc(job.workerCandidates.join('、')) + '（填入上方 Worker 名称后重试）</div>';
+      }
+      showMsg('err', '部署失败：' + esc(job.error || '未知错误') + extra);
+    } else {
+      busy = true;
+      el('deployBtn').disabled = true;
+      showMsg('info', '后台任务正在执行，可锁屏或关闭页面，稍后重新打开本页会自动恢复进度。');
+    }
+    lastJobStatus = job.status;
+  }
+  async function pollJob(jobId){
+    if (activeJobId !== jobId) return;
+    try {
+      var res = await fetch('/__setup/api/job?id=' + encodeURIComponent(jobId), { cache:'no-store' });
+      var data = null;
+      try { data = await res.json(); } catch(e) {}
+      if (res.status === 404 || (data && data.notFound)) {
+        if (activeJobId === jobId) {
+          stopPoll(); activeJobId = ''; clearJobId(); busy = false;
+          el('deployBtn').disabled = false;
+          el('jobPanel').style.display = 'none';
+          showMsg('err', '未找到该后台任务（可能服务器已回收任务状态），请查看当前配置后重试。');
+          setLogs([]);
+          await refreshStatus();
+        }
+        return;
+      }
+      if (data && data.success && data.job) {
+        renderJob(data.job);
+        if (data.job.status === 'success' || data.job.status === 'error') { stopPoll(); return; }
+      } else {
+        showMsg('info', '后台任务仍在执行，正在等待状态更新…');
+      }
+    } catch(e) {
+      showMsg('info', '网络波动，正在重连后台任务…部署仍在 Cloudflare 后台继续。');
+    }
+    if (activeJobId === jobId) {
+      pollTimer = setTimeout(function(){ pollJob(jobId); }, 800);
+    }
+  }
+  function resumeJob(jobId){
+    stopPoll();
+    activeJobId = jobId;
+    busy = true;
+    el('deployBtn').disabled = true;
+    el('jobPanel').style.display = 'block';
+    el('jobStage').textContent = '正在连接后台任务…';
+    el('jobPct').textContent = '0%';
+    el('jobBar').style.width = '0%';
+    el('jobBar').className = '';
+    showMsg('info', '正在恢复后台部署进度…');
+    pollJob(jobId);
+  }
+  async function deploy(){
+    if (busy) return;
+    hideMsg(); setLogs([]); el('jobPanel').style.display = 'none';
+    var email = el('email').value.trim();
+    var apiKey = el('apiKey').value.trim();
+    var zoneId = el('zoneSelect').value;
+    var prefix = el('prefix').value.trim().toLowerCase();
+    var password = el('password').value;
+    var password2 = el('password2').value;
+    var workerName = el('workerName').value.trim();
+    if (!email || !apiKey) { showMsg('err', '请先填写 Cloudflare 邮箱和 Global API Key，并读取域名列表。'); return; }
+    if (!zoneId) { showMsg('err', '请选择要绑定的域名。'); return; }
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(prefix)) { showMsg('err', '前缀只能填写一段字母/数字/短横线，例如 emby。'); return; }
+    if (!STATUS.hasAdmin && !password) { showMsg('err', '请设置面板访问密码。'); return; }
+    if (password && password !== password2) { showMsg('err', '两次输入的面板访问密码不一致。'); return; }
+    busy = true; el('deployBtn').disabled = true;
+    showMsg('info', '正在创建 Cloudflare 后台部署任务…');
+    try {
+      var data = await post('/__setup/api/deploy', {
+        email:email, apiKey:apiKey, zoneId:zoneId, prefix:prefix,
+        password:password, password2:password2, workerName:workerName
+      });
+      if (!data.success) {
+        busy = false; el('deployBtn').disabled = false;
+        var extra = '';
+        if (data.workerCandidates && data.workerCandidates.length) {
+          extra = '<div style="margin-top:6px;">可选 Worker：' + esc(data.workerCandidates.join('、')) + '（填入上方 Worker 名称后重试）</div>';
+        }
+        showMsg('err', '部署失败：' + esc(data.error || '未知错误') + extra);
+        return;
+      }
+      saveJobId(data.jobId);
+      lastJobStatus = '';
+      busy = false;
+      resumeJob(data.jobId);
+    } catch(e) {
+      busy = false; el('deployBtn').disabled = false;
+      showMsg('err', '提交后台任务失败：' + esc(e && e.message || e));
+    }
+  }
+  renderStatus(STATUS);
+  if (STATUS.zoneId) el('prefix').value = '';
+  el('loadZonesBtn').addEventListener('click', loadZones);
+  el('zoneSelect').addEventListener('change', function(){ updatePreview(); loadWorkers(); });
+  el('prefix').addEventListener('input', updatePreview);
+  el('deployBtn').addEventListener('click', deploy);
+  var savedJob = '';
+  try { savedJob = localStorage.getItem(JOB_KEY) || ''; } catch(e) {}
+  if (savedJob) resumeJob(savedJob);
+})();
+</script>
+</body>
+</html>`;
+  return html.replace('__SETUP_STATE__', stateJson);
+}
+async function __setupHandle(request, env, ctx) {
+  const url = new URL(request.url);
+  const p = url.pathname;
+  if (p === '/__setup' || p === '/__setup/') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method Not Allowed', { status: 405 });
+    const st = await __setupStatus(env);
+    return __setupHtml(__setupPageHtml(st));
+  }
+  if (request.method === 'POST') {
+    const origin = request.headers.get('Origin');
+    if (origin) {
+      try {
+        if (new URL(origin).host !== url.host) return __setupJson({ success: false, error: 'Forbidden' }, 403);
+      } catch (e) {
+        return __setupJson({ success: false, error: 'Forbidden' }, 403);
+      }
+    }
+  }
+  if (p === '/__setup/api/status' && request.method === 'GET') {
+    return __setupJson({ success: true, status: await __setupStatus(env) });
+  }
+  if (p === '/__setup/api/job' && request.method === 'GET') {
+    const id = String(url.searchParams.get('id') || '');
+    if (!/^sj_[a-z0-9]{8,64}$/.test(id)) return __setupJson({ success: false, notFound: true, error: '任务不存在' }, 404);
+    const job = await __setupGetJob(env, id);
+    if (!job) return __setupJson({ success: false, notFound: true, error: '任务不存在或已过期' }, 404);
+    return __setupJson({ success: true, job: job });
+  }
+  if (p === '/__setup/api/zones' && request.method === 'POST') {
+    let body;
+    try { body = await request.json(); } catch (e) { return __setupJson({ success: false, error: '请求格式不正确' }, 400); }
+    const email = String(body.email || '').trim();
+    const key = String(body.apiKey || body.key || '').trim();
+    if (!/^[^\s@]+@[^\s@]+$/.test(email) || key.length < 20) return __setupJson({ success: false, error: '请填写有效的邮箱和 Global API Key' }, 400);
+    const v = await __setupVerifyGlobal(email, key);
+    if (!v.ok) return __setupJson({ success: false, error: v.error || '验证失败' }, 400);
+    const lr = await __setupCfListAll(email, key, '/zones?per_page=50', 10);
+    if (lr.error) return __setupJson({ success: false, error: '读取域名列表失败：' + __setupErrorDetail(lr.error, '未知错误') }, 400);
+    const zones = lr.list.map(function (z) {
+      return {
+        id: String(z.id || ''),
+        name: String(z.name || '').toLowerCase(),
+        status: String(z.status || ''),
+        accountId: String((z.account && z.account.id) || ''),
+        accountName: String((z.account && z.account.name) || '')
+      };
+    }).filter(function (z) { return z.id && z.name && z.status !== 'deleted'; }).sort(function (a, b) {
+      const ao = a.status === 'active' ? 0 : 1;
+      const bo = b.status === 'active' ? 0 : 1;
+      if (ao !== bo) return ao - bo;
+      return a.name.localeCompare(b.name);
+    });
+    return __setupJson({ success: true, zones: zones });
+  }
+  if (p === '/__setup/api/workers' && request.method === 'POST') {
+    let body;
+    try { body = await request.json(); } catch (e) { return __setupJson({ success: false, error: '请求格式不正确' }, 400); }
+    const email = String(body.email || '').trim();
+    const key = String(body.apiKey || body.key || '').trim();
+    const zoneId = String(body.zoneId || '').trim().toLowerCase();
+    const host = String(body.host || url.host || '').trim();
+    if (!/^[^\s@]+@[^\s@]+$/.test(email) || key.length < 20 || !/^[a-f0-9]{32}$/.test(zoneId)) {
+      return __setupJson({ success: false, error: '参数不完整' }, 400);
+    }
+    const v = await __setupVerifyGlobal(email, key);
+    if (!v.ok) return __setupJson({ success: false, error: v.error || '验证失败' }, 400);
+    const zr = await __setupCfGlobal(email, key, '/zones/' + encodeURIComponent(zoneId));
+    if (!zr.ok || !zr.data || !zr.data.success || !zr.data.result) {
+      return __setupJson({ success: false, error: '读取域名信息失败：' + __setupErrorDetail(zr, '未知错误') }, 400);
+    }
+    const zone = zr.data.result;
+    const accountId = String((zone.account && zone.account.id) || '').trim();
+    if (!accountId) return __setupJson({ success: false, error: '无法获取 Account ID' }, 400);
+    try {
+      const wr = await __setupResolveWorker(env, email, key, accountId, zoneId, host, '');
+      return __setupJson({ success: true, accountId: accountId, detected: wr.detected || '', candidates: wr.scripts || [] });
+    } catch (e) {
+      return __setupJson({ success: false, error: (e && e.message) || String(e) }, 400);
+    }
+  }
+  if (p === '/__setup/api/deploy' && request.method === 'POST') {
+    return await __setupDeploy(request, env, ctx);
+  }
+  return __setupJson({ success: false, error: 'Not Found' }, 404);
+}
+
 export default {
   async fetch(request, env, ctx) {
     const p = new URL(request.url).pathname;
+    if (p === '/__setup' || p === '/__setup/' || p.indexOf('/__setup/') === 0) {
+      try { return await __setupHandle(request, env, ctx); } catch (e) { return new Response('部署向导加载失败：' + ((e && e.message) || e), { status: 500, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' } }); }
+    }
+    try {
+      const __st = await __setupStatus(env);
+      if (!__st.complete) {
+        if (p === '/__client_rtt__') return new Response(null, { status: 204 });
+        if (p.indexOf('/api/') === 0 || p.indexOf('/tg-api/') === 0 || request.method !== 'GET') {
+          return __setupJson({ success: false, setupRequired: true, error: 'Worker 尚未完成部署，请打开 /__setup 完成引导', setupUrl: '/__setup' }, 503);
+        }
+        return Response.redirect(new URL('/__setup', request.url).toString(), 302);
+      }
+    } catch (e) { console.error('[setup gate]', e && e.message); }
     if (__TG_PANEL_PATHS.includes(p)) {
       try { return __tgPanel(); } catch (e) { return new Response('签到面板加载失败：' + e.message, { status: 500 }); }
     }

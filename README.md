@@ -1,14 +1,14 @@
 # 𝙈𝙖𝙠𝙠𝙖𝙋𝙖𝙠𝙠𝙖 Emby 反代面板
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v4.1.17-32ade6" alt="version">
+  <img src="https://img.shields.io/badge/version-v5.0.0-32ade6" alt="version">
   <img src="https://img.shields.io/badge/platform-Cloudflare%20Workers-32ade6" alt="platform">
   <img src="https://img.shields.io/badge/storage-D1%20%28SQLite%29-32ade6" alt="storage">
   <img src="https://img.shields.io/badge/panel-%E5%8F%AF%E8%A7%86%E5%8C%96%E9%9D%A2%E6%9D%BF-32ade6" alt="panel">
   <img src="https://img.shields.io/badge/license-AGPL--3.0-32ade6" alt="license">
 </p>
 
-部署在 Cloudflare Workers 上的 Emby 反代节点管理面板：单文件 `worker.js`，登录页 + 管理面板全在里面，复制粘贴即可部署，无需构建。支持全量变量与最小变量两种部署方式、多节点管理、多线路容灾、测速与 DNS、流量统计、保号提醒、订阅者只读模式、节点申请审核和三级权限。
+部署在 Cloudflare Workers 上的 Emby 反代节点管理面板：单文件 `worker.js`，登录页 + 管理面板全在里面，复制粘贴即可部署，无需构建。支持 Global Key 自动部署向导、全量变量与最小变量部署、多节点管理、多线路容灾、测速与 DNS、流量统计、保号提醒、订阅者只读模式、节点申请审核和三级权限。
 
 - **频道**：[𝙈𝙖𝙠𝙠𝙖𝙋𝙖𝙠𝙠𝙖’𝙨 𝘾𝙝𝙖𝙣𝙣𝙚𝙡](https://t.me/MakkaPakkaOvO)　**群组**：[𝙈𝙖𝙠𝙠𝙖𝙋𝙖𝙠𝙠𝙖’𝙨 𝙂𝙧𝙤𝙪𝙥](https://t.me/MakkaPakkaGroupO_O)
 - 不懂的进群问，群内回复关键词「教程」看图文教程。
@@ -16,9 +16,45 @@
 
 ---
 
-## 部署
+## 部署（5.0.0 推荐）
 
-**准备**：Cloudflare 账号、一个域名（可用 [DNSHE](https://my.dnshe.com/register.php) 免费域名）。公开仓库只放混淆后的发布文件，完整明源在备份库 [`EMBY-PROXY-BACKUP`](https://github.com/MakkaPakka518/EMBY-PROXY-BACKUP) 的 `CF/正常/worker.js`（混淆只允许覆盖 `//网页区域` 以下，上方补丁与更新地址必须保持明文，否则在线更新会失效）。
+> **5.0.0 起主推 Global API Key 自动部署向导**：不用手动建 D1、不用手动申请 `CF_API_TOKEN`、不用逐项配置 Worker 变量。填入 Cloudflare 邮箱、Global API Key 和面板密码，向导会自动完成资源创建、绑定、重新部署、路由与 DNS。
+
+**准备**
+
+- Cloudflare 账号；
+- 一个已接入 Cloudflare 的域名（可用 [DNSHE](https://my.dnshe.com/register.php) 免费域名）；
+- 公开仓库根目录的发布文件 [worker.js](worker.js)（混淆版）。完整可读明源在同仓库 [`明文/worker.js`](明文/worker.js)，并同步保存在备份库 [`EMBY-PROXY-BACKUP`](https://github.com/MakkaPakka518/EMBY-PROXY-BACKUP) 的 `CF/正常/worker.js`（混淆只允许覆盖 `//网页区域` 以下，上方补丁与更新地址必须保持明文，否则在线更新会失效）。
+
+### 1. 创建 Worker 并粘贴最新代码
+
+1. 控制台 → **Workers & Pages** → **Create** → **Create Worker** → 起名 → **Deploy**。不需要提前创建 D1 或配置变量。
+2. 进入 Worker → **Edit code** → 清空默认代码 → 粘贴根目录 [worker.js](worker.js) → **Deploy**。
+
+### 2. 打开自动部署向导
+
+访问 `https://<你的 Worker 域名>`，缺少关键配置时会自动进入 `/__setup`；也可以手动打开：
+
+```text
+https://<你的 Worker 域名>/__setup
+```
+
+### 3. 填写部署信息并自动完成
+
+1. 填写 Cloudflare 账号邮箱和 **Global API Key**，点击读取域名列表并选择域名 Zone；Global API Key 仅用于部署期，不会保存到 Worker 变量、D1 或响应中。
+2. 填写想要的访问前缀（例如 `mlf`，最终域名为 `mlf.你的域名`）、面板访问密码并确认；Worker 名称会自动识别。
+3. 点击 **开始自动创建并绑定**，向导会依次完成：
+   - 创建或复用 D1 数据库，并绑定为 `DB`；
+   - 生成并校验限定权限的 `CF_API_TOKEN`；
+   - 合并写入 Worker 绑定与变量（包括 `ADMIN_TOKEN` 等）并重新部署 Worker；
+   - 绑定 `前缀.域名/*` 的 Worker 路由；
+   - 创建 `前缀.域名 -> saas.sin.fan` 的代理 CNAME（开启小黄云）。
+4. 任务在 Cloudflare 后台执行，刷新页面、锁屏或短暂断网后重新打开 `/__setup` 会自动恢复进度。完成后访问 `https://前缀.域名` 或用 `workers.dev` 地址，输入刚才设置的面板密码登录。
+
+> 如果中途失败，重新打开 `/__setup` 再执行一次即可：已创建的 D1、`CF_API_TOKEN`、路由会被复用；重新填写密码会覆盖面板密码，留空则保留原密码。
+
+<details>
+<summary><strong>旧版手动部署、部署要求与环境变量（4.1.17 及更早，兼容保留，点击展开）</strong></summary>
 
 ### 1. 创建 Worker 与 D1
 
@@ -65,6 +101,8 @@ Worker 变量最少只需配置下面两项，并绑定 D1 数据库 `DB`：
 1. Worker → **Edit code** → 清空默认代码 → 粘贴本仓库 [worker.js](worker.js) → **Deploy**。
 2. **Settings → Domains & Routes** 添加反代域名路由（域名需已接入 CF）；再到域名 DNS 添加 CNAME，关小黄云，目标 `saas.sin.fan`。
 3. 访问 `workers.dev` 子域或自定义域名，用 `ADMIN_TOKEN` 登录；点头像 → **账户设置** 可改网页密码、添加订阅者。
+
+</details>
 
 ---
 
