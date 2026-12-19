@@ -2955,6 +2955,40 @@ function toSvg(s){
             </div>
             <div id="accountAdminPanel" style="display:flex; flex-direction:column; gap:16px;">
                 <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <div style="font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;user-select:none;flex:1 1 210px;min-width:0;" onclick="tgSetSec('runtime')"><span id="setSecArr-runtime" style="font-size:11px;color:var(--text-sec);">▸</span> ${I.gear} 功能检测与 Worker 变量</div>
+                        <span id="runtimeSummaryBadge" onclick="tgSetSec('runtime')" style="font-size:11px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);color:var(--text-sec);white-space:nowrap;cursor:pointer;">检测中…</span>
+                    </div>
+                    <div id="setSec-runtime" style="display:none; margin-top:10px;">
+                        <div style="font-size:12px;color:var(--text-sec);line-height:1.7;margin-bottom:10px;">最少只需在 Cloudflare Worker 变量里配置 <b style="color:var(--text);">ADMIN_TOKEN</b> 和 <b style="color:var(--text);">CF_API_TOKEN</b>（并绑定 DB），基础反代即可使用。其余 CF 参数可在下面填写并保存到 D1；<b style="color:var(--text);">Worker 环境变量已设置时对应输入框灰色只读</b>，面板配置不会覆盖环境变量。</div>
+                        <div id="runtimeEnvChips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+                        <div style="font-size:13px;font-weight:600;margin:10px 0 8px;">CF 功能参数 <span style="font-weight:400;color:var(--text-sec);font-size:12px;">（环境变量优先，未设置时读取面板配置）</span></div>
+                        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;">
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_ZONE_ID <span id="rtSource-cfZoneId" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfZoneId" placeholder="32 位十六进制 Zone ID" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_DOMAIN <span id="rtSource-cfDomain" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfDomain" placeholder="emby.example.com" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_ACCOUNT_ID <span id="rtSource-cfAccountId" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfAccountId" placeholder="32 位十六进制 Account ID" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_WORKER_NAME <span id="rtSource-cfWorkerName" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfWorkerName" placeholder="Worker 项目名" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                        </div>
+                        <div id="rtLockedHint" style="display:none;font-size:12px;color:var(--text-sec);margin-top:8px;line-height:1.6;">灰色只读项由 Cloudflare Worker 环境变量提供；如需修改请到 Cloudflare 后台 Variables 修改，面板里保留的旧值不生效。</div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+                            <button class="btn-submit" id="rtSaveBtn" onclick="saveRuntimeConfig()">保存面板配置</button>
+                            <button class="btn-ghost" id="rtDiscoverBtn" onclick="discoverRuntimeConfig()">自动发现 CF 信息</button>
+                            <button class="btn-ghost" id="rtDetectBtn" onclick="runCapabilityCheck(true)">重新检测</button>
+                        </div>
+                        <div id="runtimeDiscoverNotes" style="display:none;font-size:12px;color:var(--text-sec);line-height:1.7;margin-top:8px;padding:8px 10px;border:1px dashed var(--border);border-radius:10px;"></div>
+                        <div style="font-size:13px;font-weight:600;margin:14px 0 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">功能与变量检测 <span id="runtimeCheckedAt" style="font-weight:400;color:var(--text-sec);font-size:11px;"></span></div>
+                        <div id="capabilityResultList" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--text-sec);">正在检测…</div>
+                    </div>
+                </div>
+                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
                     <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('notice')"><span id="setSecArr-notice" style="font-size:11px; color:var(--text-sec);">▸</span>  公告</div>
                     <div id="setSec-notice" style="display:none; margin-top:10px;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">单条公告：发布新公告自动覆盖旧公告。子管理员与订阅用户<b style="color:var(--primary);">每次进入面板都会看到</b>，需等待 3 秒后才可关闭。留空保存即清除公告。</div>
@@ -5295,6 +5329,8 @@ function toSvg(s){
                 loadNoticeEditor();
                 loadAdminLogs();
                 loadLogo();
+                loadRuntimeConfigState();
+                runCapabilityCheck(false);
             }
         }
         function closeAccountModal() {
@@ -5644,6 +5680,191 @@ function toSvg(s){
         function auditReqSearch(v) {
             clearTimeout(auditReqTimer);
             auditReqTimer = setTimeout(loadAuditReqs, 400);
+        }
+        // ============ 极简部署：CF 参数面板配置 + 功能/变量检测 ============
+        let runtimeConfigState = { fields: {}, envReady: {} };
+        function runtimeChip(label, ok, text) {
+            var color = ok ? '#34c759' : '#ff9f0a';
+            return '<span style="font-size:11px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);color:var(--text-sec);">' + escHtml(label) + ': <b style="color:' + color + ';">' + escHtml(text) + '</b></span>';
+        }
+        async function loadRuntimeConfigState() {
+            try {
+                const res = await fetch('/api/runtime-config');
+                const d = await res.json();
+                if (!d.success) {
+                    const list = document.getElementById('capabilityResultList');
+                    if (list) list.innerHTML = '<div style="padding:10px;color:#ff3b30;">读取配置失败：' + escHtml(d.error || '未知错误') + '</div>';
+                    return;
+                }
+                runtimeConfigState = { fields: d.fields || {}, envReady: d.envReady || {} };
+                const ready = runtimeConfigState.envReady;
+                const chipBox = document.getElementById('runtimeEnvChips');
+                if (chipBox) {
+                    chipBox.innerHTML = runtimeChip('DB 绑定', !!ready.db, ready.db ? '已绑定' : '未绑定') +
+                        runtimeChip('ADMIN_TOKEN', !!ready.adminToken, ready.adminToken ? '已设置' : '未设置') +
+                        runtimeChip('CF_API_TOKEN', !!ready.cfApiToken, ready.cfApiToken ? '已设置' : '未设置');
+                }
+                let anyLocked = false;
+                ['cfZoneId', 'cfDomain', 'cfAccountId', 'cfWorkerName'].forEach(function(key) {
+                    const f = (runtimeConfigState.fields || {})[key] || { value: '', source: 'default', locked: false, envKey: key };
+                    const el = document.getElementById('rt-' + key);
+                    if (el) {
+                        el.value = f.value || '';
+                        el.disabled = !!f.locked;
+                        el.title = f.locked ? ('来自 Worker 环境变量 ' + (f.envKey || '') + '，面板只读') : '';
+                        el.style.background = f.locked ? 'var(--bg)' : '';
+                        el.style.color = f.locked ? 'var(--text-sec)' : '';
+                        el.style.opacity = f.locked ? '0.7' : '';
+                        el.style.cursor = f.locked ? 'not-allowed' : '';
+                        if (f.locked) anyLocked = true;
+                    }
+                    const src = document.getElementById('rtSource-' + key);
+                    if (src) {
+                        src.textContent = f.locked ? '来源：Worker 环境变量（只读）' : (f.source === 'panel' ? '来源：面板配置' : '来源：未配置（可在面板填写）');
+                        src.style.color = f.locked ? '#ff9f0a' : (f.source === 'panel' ? 'var(--primary)' : 'var(--text-faint)');
+                    }
+                });
+                const hint = document.getElementById('rtLockedHint');
+                if (hint) hint.style.display = anyLocked ? 'block' : 'none';
+            } catch (e) {
+                const list = document.getElementById('capabilityResultList');
+                if (list) list.innerHTML = '<div style="padding:10px;color:#ff3b30;">读取配置失败：' + escHtml(e.message || '网络异常') + '</div>';
+            }
+        }
+        async function saveRuntimeConfig() {
+            const btn = document.getElementById('rtSaveBtn');
+            if (btn && btn.disabled) return;
+            const payload = {};
+            ['cfZoneId', 'cfDomain', 'cfAccountId', 'cfWorkerName'].forEach(function(key) {
+                const el = document.getElementById('rt-' + key);
+                if (el && !el.disabled) payload[key] = el.value.trim();
+            });
+            if (!Object.keys(payload).length) { showToast('没有可在面板修改的字段（均被 Worker 环境变量锁定）'); return; }
+            if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+            try {
+                const res = await fetch('/api/runtime-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                const d = await res.json();
+                if (d.success) {
+                    showToast('面板配置已保存');
+                    await loadRuntimeConfigState();
+                    await runCapabilityCheck(false);
+                } else alert('保存失败：' + (d.error || ''));
+            } catch (e) {
+                alert('保存失败：' + e.message);
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '保存面板配置'; }
+            }
+        }
+        async function discoverRuntimeConfig() {
+            const btn = document.getElementById('rtDiscoverBtn');
+            const noteBox = document.getElementById('runtimeDiscoverNotes');
+            if (btn && btn.disabled) return;
+            if (btn) { btn.disabled = true; btn.textContent = '发现中…'; }
+            if (noteBox) { noteBox.style.display = 'block'; noteBox.textContent = '正在以只读方式读取 Cloudflare 账号/域名信息…'; }
+            try {
+                const res = await fetch('/api/runtime-config/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const d = await res.json();
+                if (!d.success) {
+                    if (noteBox) noteBox.textContent = d.error || '自动发现失败';
+                    else showToast(d.error || '自动发现失败');
+                    return;
+                }
+                const disc = d.discovered || {};
+                let filled = 0;
+                ['cfZoneId', 'cfDomain', 'cfAccountId', 'cfWorkerName'].forEach(function(key) {
+                    const v = disc[key];
+                    if (!v) return;
+                    const el = document.getElementById('rt-' + key);
+                    if (el && !el.disabled) { el.value = v; filled++; }
+                });
+                const notes = (d.notes && d.notes.length) ? d.notes.slice() : [];
+                if (filled) notes.push('已填入 ' + filled + ' 项；请确认后点「保存面板配置」。');
+                else notes.push('没有可自动填入的可编辑字段，请手动填写。');
+                if (noteBox) noteBox.textContent = notes.join(' ');
+                showToast(filled ? ('已填入 ' + filled + ' 项，请确认后保存') : '没有可填入项');
+            } catch (e) {
+                if (noteBox) noteBox.textContent = '自动发现失败：' + (e.message || '网络异常');
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '自动发现 CF 信息'; }
+            }
+        }
+        async function runCapabilityCheck(manual) {
+            const list = document.getElementById('capabilityResultList');
+            if (!list) return;
+            const btn = document.getElementById('rtDetectBtn');
+            const badge = document.getElementById('runtimeSummaryBadge');
+            if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
+            if (badge) { badge.textContent = '检测中…'; badge.style.color = 'var(--text-sec)'; }
+            list.innerHTML = '<div style="padding:10px;border:1px dashed var(--border);border-radius:10px;">正在只读检测环境变量与 CF 权限，不会修改配置或发送通知…</div>';
+            try {
+                const res = await fetch('/api/runtime-config/detect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const d = await res.json();
+                if (!d.success) throw new Error(d.error || '检测失败');
+                const features = d.features || [];
+                const okCount = features.filter(function(f) { return f.status === 'ok'; }).length;
+                const pendingCount = features.filter(function(f) { return f.status === 'pending'; }).length;
+                const badCount = features.filter(function(f) { return f.status !== 'ok' && f.status !== 'pending'; }).length;
+                if (badge) {
+                    badge.textContent = badCount ? (badCount + ' 项待处理') : (pendingCount ? ('可用 ' + okCount + ' 项') : ('全部可用 · ' + okCount + ' 项'));
+                    badge.style.color = badCount ? '#ff9f0a' : '#34c759';
+                }
+                const timeEl = document.getElementById('runtimeCheckedAt');
+                if (timeEl) timeEl.textContent = d.checkedAt ? ('上次检测：' + String(d.checkedAt).replace('T', ' ').slice(0, 19)) : '';
+                if (!features.length) { list.innerHTML = '<div style="padding:10px;">暂无检测结果</div>'; return; }
+                list.innerHTML = features.map(function(f) {
+                    const color = f.status === 'ok' ? '#34c759' : (f.status === 'pending' ? '#ff9f0a' : (f.status === 'permission' || f.status === 'error' ? '#ff3b30' : '#8e8e93'));
+                    const bg = f.status === 'ok' ? 'rgba(52,199,89,.08)' : (f.status === 'pending' ? 'rgba(255,159,10,.08)' : (f.status === 'permission' || f.status === 'error' ? 'rgba(255,59,48,.07)' : 'rgba(120,120,120,.05)'));
+                    let fixBtn = '';
+                    if (f.fix && f.fix.type === 'runtime') {
+                        fixBtn = '<button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="capabilityGo(&quot;runtime&quot;,&quot;' + escHtml(f.fix.field || '') + '&quot;)">' + escHtml(f.fix.label || '去设置') + '</button>';
+                    } else if (f.fix && f.fix.type === 'notify') {
+                        fixBtn = '<button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="capabilityGo(&quot;notify&quot;,&quot;' + escHtml(f.fix.field || '') + '&quot;)">' + escHtml(f.fix.label || '去通知设置') + '</button>';
+                    } else if (f.fix && f.fix.type === 'tggroup') {
+                        fixBtn = '<button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="capabilityGo(&quot;tggroup&quot;,&quot;' + escHtml(f.fix.field || '') + '&quot;)">' + escHtml(f.fix.label || '去日报设置') + '</button>';
+                    } else if (f.fix && f.fix.type === 'worker') {
+                        fixBtn = '';
+                    }
+                    const workerHint = (f.fix && f.fix.type === 'worker') ? '<div style="font-size:11px;color:var(--text-faint);margin-top:4px;">需在 Worker 变量设置 ' + escHtml(f.fix.envKey || '') + '</div>' : '';
+                    const needs = (f.needs && f.needs.length) ? '<div style="font-size:11px;color:var(--text-faint);margin-top:4px;line-height:1.6;">需要：' + escHtml(f.needs.join('、')) + '</div>' : '';
+                    const missing = (f.missing && f.missing.length) ? '<div style="font-size:11px;color:#ff9f0a;margin-top:3px;">缺少：' + escHtml(f.missing.join('、')) + '</div>' : '';
+                    return '<div style="background:' + bg + ';border:1px solid var(--border);border-radius:12px;padding:10px 12px;">' +
+                        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                            '<span style="width:8px;height:8px;border-radius:999px;background:' + color + ';flex:none;"></span>' +
+                            '<span style="font-weight:600;color:var(--text);font-size:13px;">' + escHtml(f.name) + '</span>' +
+                            '<span style="font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid ' + color + ';color:' + color + ';">' + escHtml(f.statusLabel || '') + '</span>' +
+                            '<span style="margin-left:auto;">' + fixBtn + '</span>' +
+                        '</div>' +
+                        '<div style="color:var(--text-sec);font-size:12px;line-height:1.6;margin-top:5px;word-break:break-word;">' + escHtml(f.summary || '') + '</div>' + workerHint + needs + missing + '</div>';
+                }).join('');
+            } catch (e) {
+                if (badge) { badge.textContent = '检测失败'; badge.style.color = '#ff3b30'; }
+                list.innerHTML = '<div style="padding:10px;color:#ff3b30;">检测失败：' + escHtml(e.message || '未知错误') + '</div>';
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '重新检测'; }
+            }
+        }
+        function capabilityGo(type, field) {
+            function openSection(id) {
+                const box = document.getElementById('setSec-' + id);
+                if (box && box.style.display === 'none') tgSetSec(id);
+            }
+            function focusEl(id) {
+                const el = document.getElementById(id);
+                if (!el) return;
+                try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+                try { if (!el.disabled) el.focus(); } catch (e) {}
+            }
+            if (type === 'runtime') {
+                openSection('runtime');
+                focusEl('rt-' + (field || 'cfZoneId'));
+            } else if (type === 'notify') {
+                openSection('notify');
+                const map = { barkKey: 'barkKey', tgToken: 'tgToken', tgChatId: 'tgChatId', serverChanKey: 'serverChanKey', dingTalkWebhook: 'dingTalkWebhook' };
+                focusEl(map[field] || 'tgToken');
+            } else if (type === 'tggroup') {
+                openSection('tggroup');
+                focusEl('tgGroupBotToken');
+            }
         }
         // 账户设置内区块收起/展开(申请记录/保号通知/修改密码/子管理员,默认收起防误触)
         function tgSetSec(id) {
@@ -8826,6 +9047,415 @@ window.addEventListener('pageshow', event => {
 // 2. 后端 Worker 主逻辑处理区 (核心故障转移 + TG Bot播报 + 智能流量拉取)
 // ==========================================
 
+// ============ 极简部署：CF 参数优先读 Worker 环境变量，其次读面板 D1 ============
+// 仅 CF_ZONE_ID / CF_DOMAIN / CF_ACCOUNT_ID / CF_WORKER_NAME 支持面板兜底；
+// ADMIN_TOKEN / CF_API_TOKEN 固定只读 Worker 变量，不会保存进 D1。
+const RUNTIME_CONFIG_APP_KEY = 'runtime_settings_v1';
+const RUNTIME_CONFIG_FIELDS = {
+    cfZoneId: { envKey: 'CF_ZONE_ID', label: 'Zone ID', placeholder: '32 位十六进制 Zone ID' },
+    cfDomain: { envKey: 'CF_DOMAIN', label: 'Emby 反代域名', placeholder: 'emby.example.com' },
+    cfAccountId: { envKey: 'CF_ACCOUNT_ID', label: 'Account ID', placeholder: '32 位十六进制 Account ID' },
+    cfWorkerName: { envKey: 'CF_WORKER_NAME', label: 'Worker 名称', placeholder: 'Worker 项目名' }
+};
+const RUNTIME_CONFIG_KEYS = Object.keys(RUNTIME_CONFIG_FIELDS);
+const RUNTIME_CONFIG_TTL_MS = 15000;
+let __runtimeConfigCache = { db: null, raw: {}, at: 0 };
+const __RUNTIME_CONFIG_META = new WeakMap();
+const __RUNTIME_RAW_ENV = new WeakMap();
+
+function runtimeConfigEnvVal(env, envKey) {
+    if (!env) return '';
+    const v = env[envKey];
+    return v === undefined || v === null ? '' : String(v).trim();
+}
+function clearRuntimeConfigCache() {
+    __runtimeConfigCache = { db: null, raw: {}, at: 0 };
+}
+async function getRuntimePanelRaw(env, opts) {
+    if (!env || !env.DB) return {};
+    const now = Date.now();
+    if (!(opts && opts.fresh) && __runtimeConfigCache.db === env.DB && now - __runtimeConfigCache.at < RUNTIME_CONFIG_TTL_MS) {
+        return __runtimeConfigCache.raw;
+    }
+    let raw = {};
+    try {
+        const row = await env.DB.prepare('SELECT value FROM app_config WHERE key = ?').bind(RUNTIME_CONFIG_APP_KEY).first();
+        if (row && row.value) {
+            const parsed = JSON.parse(row.value);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed;
+        }
+    } catch (e) {}
+    __runtimeConfigCache = { db: env.DB, raw, at: now };
+    return raw;
+}
+function validateRuntimeField(key, value) {
+    const v = String(value == null ? '' : value).trim();
+    if (!v) return { ok: true, value: '' };
+    if (key === 'cfZoneId' || key === 'cfAccountId') {
+        if (!/^[a-f0-9]{32}$/i.test(v)) return { ok: false, error: RUNTIME_CONFIG_FIELDS[key].envKey + ' 需为 32 位十六进制字符' };
+        return { ok: true, value: v };
+    }
+    if (key === 'cfDomain') {
+        const host = normalizeCFDomain(v);
+        if (!host) return { ok: false, error: 'CF_DOMAIN 需为有效域名（例如 emby.example.com）' };
+        return { ok: true, value: host };
+    }
+    if (key === 'cfWorkerName') {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v)) return { ok: false, error: 'CF_WORKER_NAME 格式不正确' };
+        return { ok: true, value: v };
+    }
+    return { ok: true, value: v };
+}
+async function getRuntimeConfigMeta(env, opts) {
+    const raw = await getRuntimePanelRaw(env, opts);
+    const meta = {};
+    for (const key of RUNTIME_CONFIG_KEYS) {
+        const envVal = runtimeConfigEnvVal(env, RUNTIME_CONFIG_FIELDS[key].envKey);
+        const panelVal = raw[key] == null ? '' : String(raw[key]).trim();
+        if (envVal) meta[key] = { value: envVal, source: 'env', locked: true };
+        else if (panelVal) meta[key] = { value: panelVal, source: 'panel', locked: false };
+        else meta[key] = { value: '', source: 'default', locked: false };
+    }
+    return meta;
+}
+async function resolveRuntimeEnv(env) {
+    if (!env || !env.DB) return env;
+    let meta;
+    try { meta = await getRuntimeConfigMeta(env); } catch (e) { return env; }
+    let resolved;
+    try { resolved = Object.create(env); } catch (e) { return env; }
+    let changed = false;
+    for (const key of RUNTIME_CONFIG_KEYS) {
+        const envKey = RUNTIME_CONFIG_FIELDS[key].envKey;
+        if (meta[key].source === 'panel' && meta[key].value) {
+            try {
+                // 非枚举覆盖：for...in env 备份/重部署绑定变量时，不会把面板值写回 Worker 环境变量
+                Object.defineProperty(resolved, envKey, { value: meta[key].value, enumerable: false, configurable: true, writable: true });
+                changed = true;
+            } catch (e) {}
+        }
+    }
+    const outEnv = changed ? resolved : env;
+    try {
+        __RUNTIME_CONFIG_META.set(outEnv, meta);
+        __RUNTIME_RAW_ENV.set(outEnv, env);
+    } catch (e) {}
+    return outEnv;
+}
+function runtimeConfigMetaOf(env) {
+    try { return (env && __RUNTIME_CONFIG_META.get(env)) || null; } catch (e) { return null; }
+}
+function runtimeRawEnvOf(env) {
+    try {
+        const raw = env && __RUNTIME_RAW_ENV.get(env);
+        if (raw) return raw;
+    } catch (e) {}
+    return env;
+}
+
+async function cfApiRequest(url, token, method, body) {
+    const headers = { 'Authorization': 'Bearer ' + token };
+    const init = { method: method || 'GET', headers };
+    if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+    }
+    try {
+        const res = await fetch(url, init);
+        let data = null;
+        try { data = await res.json(); } catch (e) {}
+        return { ok: res.ok, status: res.status, data };
+    } catch (e) {
+        return { ok: false, status: 0, data: null, error: (e && e.message) || String(e) };
+    }
+}
+function cfApiErrorText(r, fallback) {
+    if (r && r.error) return r.error;
+    const errs = r && r.data && Array.isArray(r.data.errors) ? r.data.errors : [];
+    if (errs.length && errs[0] && errs[0].message) return errs[0].message;
+    return fallback || ('HTTP ' + ((r && r.status) || 0));
+}
+function cfApiIsPermission(r) {
+    if (!r) return false;
+    if (r.status === 401 || r.status === 403) return true;
+    const errs = r.data && Array.isArray(r.data.errors) ? r.data.errors : [];
+    return errs.some(e => [10000, 9109].includes(Number(e && e.code)) || /auth|permission|not authorized|forbidden|invalid api token|no permission/i.test(String((e && e.message) || '')));
+}
+async function getCFTokenState(token) {
+    if (!token) return { state: 'missing_var', detail: '未配置 Worker 变量 CF_API_TOKEN' };
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/user/tokens/verify', token);
+    if (r.ok && r.data && r.data.success && r.data.result && String(r.data.result.status || '').toLowerCase() === 'active') {
+        return { state: 'ok', detail: 'CF_API_TOKEN 有效' };
+    }
+    if (cfApiIsPermission(r)) return { state: 'permission', detail: 'Token 无效或权限不足：' + cfApiErrorText(r) };
+    return { state: 'error', detail: 'Cloudflare Token 校验失败：' + cfApiErrorText(r) };
+}
+async function checkCFZoneAnalytics(token, zoneId) {
+    const end = new Date();
+    const start = new Date(end.getTime() - 3600000);
+    const query = `query { viewer { zones(filter: {zoneTag: "${zoneId}"}) { httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: "${start.toISOString()}", datetime_leq: "${end.toISOString()}"}) { count } } } }`;
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/graphql', token, 'POST', { query });
+    if (!r.ok) {
+        if (cfApiIsPermission(r)) return { state: 'permission', detail: '缺少 Analytics:Read 权限：' + cfApiErrorText(r) };
+        return { state: 'error', detail: '统计接口异常：' + cfApiErrorText(r) };
+    }
+    const errs = (r.data && r.data.errors) || [];
+    if (errs.length) {
+        const msg = errs.map(e => (e && e.message) || '').join('；');
+        if (/auth|permission|not authorized|forbidden|invalid api token|no permission/i.test(msg) || errs.some(e => [10000, 9109].includes(Number(e && e.code)))) {
+            return { state: 'permission', detail: '缺少 Analytics:Read 权限：' + msg };
+        }
+        return { state: 'error', detail: 'Analytics 查询失败：' + msg };
+    }
+    const zones = r.data && r.data.data && r.data.data.viewer && r.data.data.viewer.zones;
+    if (!Array.isArray(zones) || !zones.length) return { state: 'error', detail: 'Zone ID 不存在或该 Token 无权访问此 Zone' };
+    return { state: 'ok', detail: 'Zone 统计读取正常' };
+}
+async function checkCFDnsRead(token, zoneId) {
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/zones/' + encodeURIComponent(zoneId) + '/dns_records?per_page=1', token);
+    if (r.ok) return { state: 'ok', detail: 'DNS 记录读取正常' };
+    if (cfApiIsPermission(r)) return { state: 'permission', detail: '缺少 DNS:Edit 权限：' + cfApiErrorText(r) };
+    if (r.status === 404) return { state: 'error', detail: 'Zone 不存在：' + cfApiErrorText(r) };
+    return { state: 'error', detail: 'DNS 接口异常：' + cfApiErrorText(r) };
+}
+async function checkCFWorkerRead(token, accountId, workerName) {
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(accountId) + '/workers/scripts/' + encodeURIComponent(workerName), token);
+    if (r.ok) return { state: 'ok', detail: 'Worker 脚本读取正常' };
+    if (cfApiIsPermission(r)) return { state: 'permission', detail: '缺少 Workers Scripts:Edit 权限：' + cfApiErrorText(r) };
+    if (r.status === 404) return { state: 'error', detail: 'Account ID 或 Worker 名称不存在：' + cfApiErrorText(r) };
+    return { state: 'error', detail: 'Workers 接口异常：' + cfApiErrorText(r) };
+}
+async function buildRuntimeCapabilities(env, meta) {
+    meta = meta || await getRuntimeConfigMeta(env);
+    const fieldVal = key => (meta && meta[key] && meta[key].value) || '';
+    const token = runtimeConfigEnvVal(env, 'CF_API_TOKEN');
+    const adminToken = runtimeConfigEnvVal(env, 'ADMIN_TOKEN');
+    const dbBound = !!(env && env.DB);
+    const zoneId = fieldVal('cfZoneId');
+    const domain = fieldVal('cfDomain');
+    const accountId = fieldVal('cfAccountId');
+    const workerName = fieldVal('cfWorkerName');
+    const LABELS = { ok: '可用', unconfigured: '未配置', missing_var: '缺变量', permission: '权限不足', error: '异常', pending: '待操作校验' };
+    const features = [];
+    const add = (id, name, status, summary, needs, missing, fix) => {
+        features.push({ id, name, status, statusLabel: LABELS[status] || status, summary: summary || '', needs: needs || [], missing: missing || [], fix: fix || null });
+    };
+    const workerFix = envKey => ({ type: 'worker', envKey: envKey, label: '需 Worker 变量' });
+    const runtimeFix = (field, label) => ({ type: 'runtime', field: field, label: label || '去设置' });
+    const notifyFix = (field, label) => ({ type: 'notify', field: field || '', label: label || '去通知设置' });
+
+    add('reverse_proxy', '基础反向代理', dbBound ? 'ok' : 'missing_var',
+        dbBound ? 'D1 已绑定，节点反代可用（未配置 CF 变量也可正常使用）' : '缺少 D1 绑定：请在 Worker 设置里添加名为 DB 的 D1 数据库',
+        ['DB（D1 绑定）'], dbBound ? [] : ['DB'], dbBound ? null : workerFix('DB'));
+
+    add('admin_auth', '管理员登录', adminToken ? 'ok' : 'missing_var',
+        adminToken ? 'Worker 变量 ADMIN_TOKEN 已配置' : '缺少 ADMIN_TOKEN：请在 Worker 变量中配置管理密码（固定只读，不在面板保存）',
+        ['ADMIN_TOKEN（Worker 变量）'], adminToken ? [] : ['ADMIN_TOKEN'], adminToken ? null : workerFix('ADMIN_TOKEN'));
+
+    const tokenState = await getCFTokenState(token);
+    add('cf_token', 'Cloudflare API Token', tokenState.state,
+        tokenState.state === 'ok' ? 'Token 校验通过，可用于以下 CF 功能权限检测' : tokenState.detail + '（请在 Worker 变量设置 CF_API_TOKEN，固定只读）',
+        ['CF_API_TOKEN（Worker 变量）'], token ? [] : ['CF_API_TOKEN'], tokenState.state === 'ok' ? null : workerFix('CF_API_TOKEN'));
+
+    let zoneCheck = null;
+    const ensureZoneCheck = async () => {
+        if (!zoneCheck) zoneCheck = await checkCFZoneAnalytics(token, zoneId);
+        return zoneCheck;
+    };
+
+    // 流量统计（全站）
+    if (!token) add('cf_analytics', '流量统计（全站）', 'missing_var', '需要 Worker 变量 CF_API_TOKEN 和 CF_ZONE_ID', ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], ['CF_API_TOKEN'], workerFix('CF_API_TOKEN'));
+    else if (tokenState.state !== 'ok') add('cf_analytics', '流量统计（全站）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], [], workerFix('CF_API_TOKEN'));
+    else if (!zoneId) add('cf_analytics', '流量统计（全站）', 'missing_var', '未配置 Zone ID：可在面板设置，也可在 Worker 变量设置 CF_ZONE_ID', ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], ['CF_ZONE_ID'], runtimeFix('cfZoneId', '去设置 Zone ID'));
+    else {
+        const zc = await ensureZoneCheck();
+        add('cf_analytics', '流量统计（全站）', zc.state, zc.state === 'ok' ? 'Zone 统计接口读取正常，全站请求数/带宽统计可用' : zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : (zc.state === 'error' ? runtimeFix('cfZoneId', '检查 Zone ID') : null));
+    }
+
+    // Emby 域名流量（TG 日报）
+    if (!token) add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'missing_var', '需要 CF_API_TOKEN、CF_ZONE_ID 和 CF_DOMAIN', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], ['CF_API_TOKEN'], workerFix('CF_API_TOKEN'));
+    else if (tokenState.state !== 'ok') add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], [], workerFix('CF_API_TOKEN'));
+    else if (!zoneId) add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'missing_var', '缺少 CF_ZONE_ID', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], ['CF_ZONE_ID'], runtimeFix('cfZoneId', '去设置 Zone ID'));
+    else {
+        const zc = await ensureZoneCheck();
+        if (zc.state !== 'ok') add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', zc.state, zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+        else if (!domain) add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'unconfigured', '尚未配置 CF_DOMAIN，无法按 Emby 域名精确统计流量；请在面板填写反代域名', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], ['CF_DOMAIN'], runtimeFix('cfDomain', '去设置域名'));
+        else add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'ok', '已配置 Emby 域名 ' + domain + '，可按域名统计流量', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], [], null);
+    }
+
+    // DNS 管理
+    {
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!zoneId) miss.push('CF_ZONE_ID');
+        if (!domain) miss.push('CF_DOMAIN');
+        if (miss.length) {
+            const fix = !token ? workerFix('CF_API_TOKEN') : (!zoneId ? runtimeFix('cfZoneId', '去设置 Zone ID') : runtimeFix('cfDomain', '去设置域名'));
+            add('cf_dns', 'DNS 管理（查看/修改记录）', 'missing_var', '缺少：' + miss.join('、') + '；Zone ID/域名可在面板设置，CF_API_TOKEN 需在 Worker 变量设置', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], miss, fix);
+        } else if (tokenState.state !== 'ok') add('cf_dns', 'DNS 管理（查看/修改记录）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], [], workerFix('CF_API_TOKEN'));
+        else {
+            const zc = await ensureZoneCheck();
+            if (zc.state !== 'ok') add('cf_dns', 'DNS 管理（查看/修改记录）', zc.state, zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+            else {
+                const dc = await checkCFDnsRead(token, zoneId);
+                add('cf_dns', 'DNS 管理（查看/修改记录）', dc.state, dc.state === 'ok' ? 'DNS 记录读取正常；修改记录时由 Cloudflare 校验 DNS:Edit 写权限' : dc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], [], dc.state === 'permission' ? workerFix('CF_API_TOKEN') : null);
+            }
+        }
+    }
+
+    // 缓存清理（写操作只检查前置条件，检测不执行清理）
+    {
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!zoneId) miss.push('CF_ZONE_ID');
+        if (miss.length) add('cf_cache_purge', '缓存清理（Purge Cache）', 'missing_var', '缺少：' + miss.join('、'), ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], miss, !token ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '去设置 Zone ID'));
+        else if (tokenState.state !== 'ok') add('cf_cache_purge', '缓存清理（Purge Cache）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], [], workerFix('CF_API_TOKEN'));
+        else {
+            const zc = await ensureZoneCheck();
+            if (zc.state !== 'ok') add('cf_cache_purge', '缓存清理（Purge Cache）', zc.state, zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+            else add('cf_cache_purge', '缓存清理（Purge Cache）', 'pending', '基础条件齐全；检测只做只读检查，不会执行清理，实际清理时由 Cloudflare 校验 Cache Purge 权限', ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], [], null);
+        }
+    }
+
+    // Smart Placement / 回边缘
+    {
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!accountId) miss.push('CF_ACCOUNT_ID');
+        if (!workerName) miss.push('CF_WORKER_NAME');
+        if (miss.length) {
+            const fix = !token ? workerFix('CF_API_TOKEN') : (!accountId ? runtimeFix('cfAccountId', '去设置 Account ID') : runtimeFix('cfWorkerName', '去设置 Worker 名称'));
+            add('cf_placement', '区域调度 / 回边缘（Smart Placement）', 'missing_var', '缺少：' + miss.join('、') + '；Account ID/Worker 名称可在面板设置', ['CF_API_TOKEN', 'CF_ACCOUNT_ID', 'CF_WORKER_NAME', 'Workers Scripts:Edit'], miss, fix);
+        } else if (tokenState.state !== 'ok') add('cf_placement', '区域调度 / 回边缘（Smart Placement）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ACCOUNT_ID', 'CF_WORKER_NAME', 'Workers Scripts:Edit'], [], workerFix('CF_API_TOKEN'));
+        else {
+            const wc = await checkCFWorkerRead(token, accountId, workerName);
+            add('cf_placement', '区域调度 / 回边缘（Smart Placement）', wc.state, wc.state === 'ok' ? 'Worker 脚本读取正常；修改 placement 时由 Cloudflare 校验 Workers Scripts:Edit 写权限' : wc.detail, ['CF_API_TOKEN', 'CF_ACCOUNT_ID', 'CF_WORKER_NAME', 'Workers Scripts:Edit'], [], wc.state === 'permission' ? workerFix('CF_API_TOKEN') : null);
+        }
+    }
+
+    // 保号通知 / 新版本通知（已有面板配置，面板保持可编辑，不因环境变量锁死）
+    const notify = await getNotifyCfg(env);
+    if (notify.barkNotify !== false && String(notify.barkKey || '').trim()) {
+        add('notify_bark', '保号通知 · Bark', 'ok', 'Bark Key 已配置，可用于保号提醒/新版本通知', ['面板「保号通知」→ Bark Key'], [], null);
+    } else {
+        add('notify_bark', '保号通知 · Bark', 'unconfigured', '未配置 Bark Key 或未勾选 Bark；可在面板「保号通知」按需设置', ['面板「保号通知」→ Bark Key'], ['Bark Key'], notifyFix('barkKey'));
+    }
+    if (notify.tgNotify !== false && String(notify.tgToken || '').trim() && String(notify.tgChatId || '').trim()) {
+        add('notify_tg', '保号通知 · Telegram', 'ok', 'Telegram Bot Token 与 Chat ID 已配置（面板配置优先，也可沿用 Worker 变量兜底）', ['面板「保号通知」→ TG Bot Token + Chat ID'], [], null);
+    } else {
+        add('notify_tg', '保号通知 · Telegram', 'unconfigured', '未配置 Telegram Bot Token/Chat ID 或未勾选 Telegram；可在面板「保号通知」设置', ['面板「保号通知」→ TG Bot Token + Chat ID'], ['TG Bot Token', 'TG Chat ID'], notifyFix('tgToken'));
+    }
+    if (notify.serverChanNotify === true && String(notify.serverChanKey || '').trim()) {
+        add('notify_serverchan', '保号通知 · Server酱', 'ok', 'Server酱 SendKey 已配置', ['面板「保号通知」→ Server酱 SendKey'], [], null);
+    } else {
+        add('notify_serverchan', '保号通知 · Server酱', 'unconfigured', '未配置 Server酱 SendKey 或未勾选 Server酱；可在面板「保号通知」设置', ['面板「保号通知」→ Server酱 SendKey'], ['Server酱 SendKey'], notifyFix('serverChanKey'));
+    }
+    if (notify.dingTalkNotify === true && String(notify.dingTalkWebhook || '').trim()) {
+        add('notify_dingtalk', '保号通知 · 钉钉', 'ok', '钉钉 Webhook 已配置', ['面板「保号通知」→ 钉钉 Webhook'], [], null);
+    } else {
+        add('notify_dingtalk', '保号通知 · 钉钉', 'unconfigured', '未配置钉钉 Webhook 或未勾选钉钉；可在面板「保号通知」设置', ['面板「保号通知」→ 钉钉 Webhook'], ['钉钉 Webhook'], notifyFix('dingTalkWebhook'));
+    }
+    const tgGroup = await getTgGroupCfg(env);
+    if (tgGroup.enabled === true && String(tgGroup.botToken || '').trim() && String(tgGroup.chatId || '').trim()) {
+        add('tg_group_daily', 'TG 群机器人日报', 'ok', '独立群 Bot Token 与群 Chat ID 已配置', ['面板「TG 群机器人日报」→ Bot Token + 群 Chat ID'], [], null);
+    } else {
+        add('tg_group_daily', 'TG 群机器人日报', 'unconfigured', '未启用或缺少群 Bot Token / 群 Chat ID；可在面板「TG 群机器人日报」设置', ['面板「TG 群机器人日报」→ Bot Token + 群 Chat ID'], ['群 Bot Token', '群 Chat ID'], { type: 'tggroup', field: 'tgGroupBotToken', label: '去日报设置' });
+    }
+
+    // 每日 TG 统计：需要 CF 域名流量 + Telegram 发信配置
+    {
+        const statsToken = runtimeConfigEnvVal(env, 'TG_BOT_TOKEN') || String(notify.tgToken || '').trim();
+        const statsChat = runtimeConfigEnvVal(env, 'TG_CHAT_ID') || String(notify.tgChatId || '').trim();
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!zoneId) miss.push('CF_ZONE_ID');
+        if (!domain) miss.push('CF_DOMAIN');
+        if (!statsToken) miss.push('TG_BOT_TOKEN');
+        if (!statsChat) miss.push('TG_CHAT_ID');
+        if (miss.length) {
+            const fix = !statsToken || !statsChat ? notifyFix('tgToken', '去配置 TG') : (!token ? workerFix('CF_API_TOKEN') : (!zoneId ? runtimeFix('cfZoneId', '去设置 Zone ID') : runtimeFix('cfDomain', '去设置域名')));
+            add('tg_daily_stats', '每日 TG 统计推送', 'unconfigured', '缺少：' + miss.join('、') + '；CF 参数可在面板补充，TG 可在 Worker 变量或「保号通知」配置', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'TG_BOT_TOKEN', 'TG_CHAT_ID'], miss, fix);
+        } else if (tokenState.state !== 'ok') {
+            add('tg_daily_stats', '每日 TG 统计推送', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'TG_BOT_TOKEN', 'TG_CHAT_ID'], [], workerFix('CF_API_TOKEN'));
+        } else {
+            const zc = await ensureZoneCheck();
+            add('tg_daily_stats', '每日 TG 统计推送', zc.state, zc.state === 'ok' ? 'CF 流量统计与 Telegram 通知均已配置，可由 Cron 触发每日统计' : zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'TG_BOT_TOKEN', 'TG_CHAT_ID'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+        }
+    }
+    return features;
+}
+async function discoverRuntimeConfigCandidates(env, meta, hostname) {
+    const token = runtimeConfigEnvVal(env, 'CF_API_TOKEN');
+    if (!token) return { success: false, error: '请先在 Worker 变量中配置 CF_API_TOKEN' };
+    const tokenState = await getCFTokenState(token);
+    if (tokenState.state !== 'ok') return { success: false, error: tokenState.detail };
+    const notes = [];
+    const h = String(hostname || '').trim().toLowerCase().replace(/:\d+$/, '');
+    const isWorkersDev = /\.workers\.dev$/i.test(h);
+    let zones = [];
+    const zr = await cfApiRequest('https://api.cloudflare.com/client/v4/zones?per_page=50', token);
+    if (zr.ok && zr.data && zr.data.success && Array.isArray(zr.data.result)) zones = zr.data.result;
+    else if (zr.status === 401 || zr.status === 403 || cfApiIsPermission(zr)) notes.push('当前 CF_API_TOKEN 无 Zone 列表读取权限（需 Zone:Read），无法自动发现 Zone ID，可手动填写或换高权限 Token');
+    else notes.push('读取 Zone 列表失败：' + cfApiErrorText(zr));
+    let pickZone = null;
+    if (h && !isWorkersDev) {
+        for (const z of zones) {
+            const zn = String((z && z.name) || '').toLowerCase();
+            if (zn && (h === zn || h.endsWith('.' + zn)) && (!pickZone || zn.length > String(pickZone.name || '').length)) pickZone = z;
+        }
+    }
+    if (!pickZone && zones.length === 1) pickZone = zones[0];
+    const discovered = {};
+    if (pickZone && pickZone.id) {
+        discovered.cfZoneId = String(pickZone.id);
+        if (h && !isWorkersDev) {
+            const zn = String(pickZone.name || '').toLowerCase();
+            if (zn && (h === zn || h.endsWith('.' + zn))) discovered.cfDomain = h;
+        }
+    } else if (zones.length > 1) {
+        notes.push('检测到多个 Zone，无法确定当前站点属于哪个，请手动填写 Zone ID');
+    }
+
+    let accounts = [];
+    const ar = await cfApiRequest('https://api.cloudflare.com/client/v4/accounts?per_page=50', token);
+    if (ar.ok && ar.data && ar.data.success && Array.isArray(ar.data.result)) accounts = ar.data.result;
+    else if (ar.status === 401 || ar.status === 403 || cfApiIsPermission(ar)) notes.push('当前 CF_API_TOKEN 无 Account 列表读取权限，无法自动发现 Account ID，可手动填写或换高权限 Token');
+    else notes.push('读取 Account 列表失败：' + cfApiErrorText(ar));
+    let pickAccount = accounts.length === 1 ? accounts[0] : (accounts.length ? accounts[0] : null);
+    if (accounts.length > 1) notes.push('检测到多个 Cloudflare 账号，已取第一个账号，若不属于当前 Worker 请手动修改');
+    if (pickAccount && pickAccount.id) discovered.cfAccountId = String(pickAccount.id);
+
+    let guessedWorker = '';
+    if (h) {
+        const wm = h.match(/^([a-z0-9-]+)\.[a-z0-9-]+\.workers\.dev$/i);
+        if (wm) guessedWorker = wm[1];
+    }
+    if (!guessedWorker && pickAccount && pickAccount.id && discovered.cfZoneId && h) {
+        const rr = await cfApiRequest('https://api.cloudflare.com/client/v4/zones/' + encodeURIComponent(discovered.cfZoneId) + '/workers/routes', token);
+        if (rr.ok && rr.data && rr.data.success && Array.isArray(rr.data.result)) {
+            for (const rt of rr.data.result) {
+                const pat = String((rt && rt.pattern) || '').toLowerCase();
+                const script = String((rt && rt.script) || '').trim();
+                if (!script || !pat) continue;
+                if (pat === h || pat === h + '/*' || pat.indexOf(h + '/') === 0 || pat === '*' + h + '/*') { guessedWorker = script; break; }
+            }
+        }
+    }
+    if (!guessedWorker && pickAccount && pickAccount.id) {
+        const sr = await cfApiRequest('https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(pickAccount.id) + '/workers/scripts', token);
+        if (sr.ok && sr.data && sr.data.success && Array.isArray(sr.data.result)) {
+            if (sr.data.result.length === 1 && sr.data.result[0] && sr.data.result[0].id) guessedWorker = String(sr.data.result[0].id);
+            else if (sr.data.result.length > 1) notes.push('检测到多个 Worker，无法确定当前 Worker 名称，请手动填写 CF_WORKER_NAME');
+        }
+    }
+    if (guessedWorker) discovered.cfWorkerName = guessedWorker;
+    else if (!discovered.cfWorkerName) notes.push('未能自动确定 Worker 名称，请手动填写 CF_WORKER_NAME');
+    if (!discovered.cfDomain) notes.push('未能自动确定 Emby 反代域名，请手动填写 CF_DOMAIN');
+    const locked = {};
+    for (const key of RUNTIME_CONFIG_KEYS) locked[key] = !!(meta && meta[key] && meta[key].locked);
+    return { success: true, discovered, notes, locked };
+}
+
 // 用于向 Cloudflare 获取对应时间段的总流量 (支持北京时间今日、近7天、近30天)
 // Emby 反代域名流量：按 CF_DOMAIN 的 Host 过滤，统计整个 Zone 会混入同主域其他子域
 function normalizeCFDomain(raw) {
@@ -9148,7 +9778,7 @@ async function getCFTodayStats(env) {
 }
 
 // 用于生成 TG 播报消息的核心工具函数 (单面板 + 流量之王统计版)
-async function sendTgStats(env, chatId) {
+async function sendTgStats(env, chatId, botTokenOverride) {
     try {
         const totalQuery = await env.DB.prepare(`SELECT COUNT(*) as count FROM visitor_logs WHERE date(timestamp, '+8 hours') = date('now', '+8 hours')`).first();
         const topRegionQuery = await env.DB.prepare(`SELECT country, COUNT(*) as c FROM visitor_logs WHERE date(timestamp, '+8 hours') = date('now', '+8 hours') GROUP BY country ORDER BY c DESC LIMIT 1`).first();
@@ -9258,7 +9888,9 @@ async function sendTgStats(env, chatId) {
             `今日流量之王:\n` +
             `${topNodeMsg}`;
 
-        await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+        const tgStatsToken = String(botTokenOverride || env.TG_BOT_TOKEN || '').trim();
+        if (!tgStatsToken) return;
+        await fetch(`https://api.telegram.org/bot${tgStatsToken}/sendMessage`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ chat_id: chatId, text: msg, parse_mode: 'Markdown' })
@@ -9340,6 +9972,9 @@ async function getNotifyCfg(env) {
     } catch (e) {}
     if (!cfg.serverChanKey && env && env.SERVERCHAN_KEY) cfg.serverChanKey = String(env.SERVERCHAN_KEY).trim();
     if (!cfg.dingTalkWebhook && env && env.DINGTALK_WEBHOOK) cfg.dingTalkWebhook = String(env.DINGTALK_WEBHOOK).trim();
+    // 兼容旧部署：面板未填写时用 Worker 变量兜底；面板填入后始终以面板为准（不锁定面板）
+    if (!cfg.tgToken && env && env.TG_BOT_TOKEN) cfg.tgToken = String(env.TG_BOT_TOKEN).trim();
+    if (!cfg.tgChatId && env && env.TG_CHAT_ID) cfg.tgChatId = String(env.TG_CHAT_ID).trim();
     try { cfg.barkSound = normalizeBarkSound(cfg.barkSound); } catch (e) { cfg.barkSound = ''; }
     return cfg;
 }
@@ -9526,6 +10161,7 @@ async function maybeScanOverdue(env) {
     try {
         if (!env.DB) return;
         if (!memGate('overdue', 120000)) return;
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
         // v3.5.0:原子节流(单条 SQL 抢占,无读后写竞态),沿用 overdue_last_check 键
         if (!(await claimThrottle(env, 'overdue_last_check', (await checkIntervalHours(env)) * 3600000))) return;
         await scanOverdueNotify(env, {});
@@ -9586,6 +10222,7 @@ async function maybeCheckUpdate(env) {
     try {
         if (!env.DB) return;
         if (!memGate('update', 120000)) return;
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
         // v3.5.0:原子节流(单条 SQL 抢占,无读后写竞态),沿用 update_notify_last_check 键
         if (!(await claimThrottle(env, 'update_notify_last_check', (await checkIntervalHours(env)) * 3600000))) return;
         await checkUpdateNotify(env);
@@ -9645,6 +10282,7 @@ async function maybeSendTgGroupDaily(env) {
     try {
         if (!env.DB) return;
         if (!memGate('tgdaily', 120000)) return;
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
         const cfg = await getTgGroupCfg(env);
         if (!cfg.enabled || !cfg.botToken || !cfg.chatId) return;
         // 北京时间:未到点直接返回且不写节流标记,保证到点后首个请求立即检查
@@ -10353,8 +10991,12 @@ async function runEmbyDoctor(route, credentials = {}) {
 const __NORMAL_WORKER = {
     // 每天自动运行发送 TG 统计
     async scheduled(event, env, ctx) {
-        if (env.TG_BOT_TOKEN && env.TG_CHAT_ID && env.DB) {
-            ctx.waitUntil(sendTgStats(env, env.TG_CHAT_ID));
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
+        if (env.DB) {
+            const notifyCfg = await getNotifyCfg(env);
+            const statsToken = runtimeConfigEnvVal(env, 'TG_BOT_TOKEN') || String(notifyCfg.tgToken || '').trim();
+            const statsChat = runtimeConfigEnvVal(env, 'TG_CHAT_ID') || String(notifyCfg.tgChatId || '').trim();
+            if (statsToken && statsChat) ctx.waitUntil(sendTgStats(env, statsChat, statsToken));
         }
         if (env.DB) {
             ctx.waitUntil(scanOverdueNotify(env, ctx));
@@ -10593,13 +11235,14 @@ const __NORMAL_WORKER = {
                 }
                 const body = await request.json();
                 if (body.message && body.message.text === '/stats') {
-                    if (env.DB && env.TG_BOT_TOKEN) {
+                    if (env.DB) {
                         // v3.5.0:只向已配置的通知聊天发送统计,忽略任意第三方伪造的 chat id
                         const tgCfg = await getNotifyCfg(env);
                         const allowedChat = String(tgCfg.tgChatId || env.TG_CHAT_ID || '').trim();
                         const reqChat = body.message.chat && body.message.chat.id;
-                        if (allowedChat && reqChat !== undefined && String(reqChat) === allowedChat) {
-                            ctx.waitUntil(sendTgStats(env, reqChat));
+                        const statsToken = runtimeConfigEnvVal(env, 'TG_BOT_TOKEN') || String(tgCfg.tgToken || '').trim();
+                        if (allowedChat && statsToken && reqChat !== undefined && String(reqChat) === allowedChat) {
+                            ctx.waitUntil(sendTgStats(env, reqChat, statsToken));
                         }
                     }
                 }
@@ -10947,6 +11590,7 @@ const __NORMAL_WORKER = {
         if (url.pathname === '/' && env.DB) ctx.waitUntil(posterKick(env).catch(() => {}));
 
         const isPanelOrApi = url.pathname === '/' || url.pathname.startsWith('/api/');
+        if (isPanelOrApi) { try { env = await resolveRuntimeEnv(env); } catch (e) {} }
         let ROLE = null;
         if (isPanelOrApi && url.pathname !== '/api/tg-webhook' && url.pathname !== '/api/entry' && url.pathname !== '/api/login' && url.pathname !== '/api/logout') {
             ROLE = await getAuthRole(request);
@@ -10967,8 +11611,11 @@ const __NORMAL_WORKER = {
         // 跨站写请求防护:带 Origin 的非 GET 面板请求,Origin 必须与当前域名一致(CSRF)
         // v3.5.0:同时在此统一做写后失效——任何已登录非 GET 请求都会清节点路由缓存与鉴权指纹缓存
         if (ROLE && request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS') {
-            memoDelPrefix('route:');   // 后台有写操作 → 清空节点配置缓存
-            memoDel('auth_fps');       // 管理员密码/订阅者可能变化
+            const isReadOnlyPost = url.pathname === '/api/runtime-config/detect' || url.pathname === '/api/runtime-config/discover';
+            if (!isReadOnlyPost) {
+                memoDelPrefix('route:');   // 后台有写操作 → 清空节点配置缓存
+                memoDel('auth_fps');       // 管理员密码/订阅者可能变化
+            }
             const reqOrigin = request.headers.get('Origin');
             if (reqOrigin) {
                 let sameOrigin = false;
@@ -11623,6 +12270,101 @@ const __NORMAL_WORKER = {
                 return Response.json({ success: true });
             } catch (e) {
                 return Response.json({ success: false, error: e.message });
+            }
+        }
+
+        // ============ 极简部署：面板配置 CF 参数 + 功能/变量检测（仅管理员，只读无副作用）============
+        if (url.pathname === '/api/runtime-config' && request.method === 'GET') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const fields = {};
+                for (const key of RUNTIME_CONFIG_KEYS) {
+                    const def = RUNTIME_CONFIG_FIELDS[key];
+                    const m = meta[key] || { value: '', source: 'default', locked: false };
+                    fields[key] = { key, envKey: def.envKey, label: def.label, placeholder: def.placeholder, value: m.value, source: m.source, locked: m.locked };
+                }
+                return Response.json({
+                    success: true,
+                    fields,
+                    envReady: {
+                        db: !!rawEnv.DB,
+                        adminToken: !!rawEnv.ADMIN_TOKEN,
+                        cfApiToken: !!rawEnv.CF_API_TOKEN
+                    },
+                    readonlyKeys: ['ADMIN_TOKEN', 'CF_API_TOKEN']
+                });
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
+            }
+        }
+        if (url.pathname === '/api/runtime-config' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                if (!env.DB) return Response.json({ success: false, error: 'D1 未绑定：请在 Worker 设置里绑定名为 DB 的 D1 数据库' });
+                const body = await request.json();
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const oldRaw = await getRuntimePanelRaw(rawEnv, { fresh: true });
+                const nextRaw = Object.assign({}, oldRaw);
+                let changed = false;
+                for (const key of RUNTIME_CONFIG_KEYS) {
+                    if (body[key] === undefined) continue;
+                    const def = RUNTIME_CONFIG_FIELDS[key];
+                    if (meta[key] && meta[key].locked) {
+                        const incoming = validateRuntimeField(key, body[key]);
+                        const oldNorm = key === 'cfDomain' ? normalizeCFDomain(meta[key].value) : String(meta[key].value || '').trim();
+                        if (!incoming.ok || incoming.value !== oldNorm) {
+                            return Response.json({ success: false, error: def.envKey + ' 已由 Worker 环境变量设置，面板为只读' });
+                        }
+                        continue;
+                    }
+                    const checked = validateRuntimeField(key, body[key]);
+                    if (!checked.ok) return Response.json({ success: false, error: checked.error });
+                    if (String(nextRaw[key] == null ? '' : nextRaw[key]) !== checked.value) {
+                        nextRaw[key] = checked.value;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    await ensureAppConfig(env);
+                    await env.DB.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').bind(RUNTIME_CONFIG_APP_KEY, JSON.stringify(nextRaw)).run();
+                    clearRuntimeConfigCache();
+                }
+                const freshMeta = await getRuntimeConfigMeta(rawEnv, { fresh: true });
+                const fields = {};
+                for (const key of RUNTIME_CONFIG_KEYS) {
+                    const def = RUNTIME_CONFIG_FIELDS[key];
+                    const m = freshMeta[key] || { value: '', source: 'default', locked: false };
+                    fields[key] = { key, envKey: def.envKey, label: def.label, placeholder: def.placeholder, value: m.value, source: m.source, locked: m.locked };
+                }
+                return Response.json({ success: true, changed, fields });
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
+            }
+        }
+        if (url.pathname === '/api/runtime-config/detect' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const features = await buildRuntimeCapabilities(env, meta);
+                return Response.json({ success: true, features, checkedAt: new Date().toISOString() });
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
+            }
+        }
+        if (url.pathname === '/api/runtime-config/discover' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const host = request.headers.get('Host') || url.host;
+                const result = await discoverRuntimeConfigCandidates(env, meta, host);
+                return Response.json(result);
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
             }
         }
 

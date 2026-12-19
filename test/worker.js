@@ -1,5 +1,5 @@
-// VERSION: 4.1.2
-const CURRENT_VERSION = "4.1.2";
+// VERSION: 4.1.16
+const CURRENT_VERSION = "4.1.16";
 
 import { connect as __cfSocketConnect } from "cloudflare:sockets";
 globalThis.__cfConnect = __cfSocketConnect;
@@ -67,23 +67,118 @@ normalizeNodeBotUrl = function normalizeNodeBotUrl(value) {
   url.pathname = url.pathname.replace(/\/$/, '');
   return url.toString();
 };
+// paul 服 522 热修复：回源 X-Forwarded-Host 跟随 Host；旧的自指编码 302 直接还原为本地路径。
+// 放在 //网页区域 之上，保证这段补丁不参与混淆。
+(function () {
+    const originalSet = Headers.prototype.set;
+    Headers.prototype.set = function (name, value) {
+        const key = String(name).toLowerCase();
+        if (key === 'x-forwarded-host') {
+            const upstreamHost = this.get('host');
+            if (upstreamHost) value = upstreamHost;
+        } else if (key === 'location' && typeof value === 'string') {
+            const m = value.match(/^(https?):\/\/([^/]+)\/([^/]+)\/(https?%3A%2F%2F.+)$/i);
+            if (m) {
+                try {
+                    const inner = new URL(decodeURIComponent(m[4]));
+                    if (inner.host === m[2]) value = `${m[1]}://${m[2]}/${m[3]}${inner.pathname}${inner.search}${inner.hash}`;
+                } catch (e) {}
+            }
+        }
+        return originalSet.call(this, name, value);
+    };
+})();
+
 //网页区域
 // ============ isolate 级内存缓存 / 一次性初始化(减少每个请求的 D1 读写) ============
 const memoStore = new Map();
-// fn 抛错时:若有旧值则沿用旧值(stale-on-error),否则继续抛出
-async function memoStale(key, ttlMs, fn) {
+// 同一线路 + 同一播放器记住上一次真正成功的 /emby 拼接方式，避免每个分片都先撞一次错误候选。
+const upstreamCandidatePreference = new Map();
+const memoInflight = new Map();
+function memoUnitSet(key, val, ttlMs) {
+  memoStore.set(key, { val, exp: Date.now() + ttlMs, refreshing: false });
+  if (memoStore.size > 500) memoStore.delete(memoStore.keys().next().value);
+}
+// 热路径禁止同步等 D1:
+//  - 未过期: 直接返回内存值
+//  - 已过期: 先返回旧值, 后台刷新(stale-while-revalidate)
+//  - 冷 key: 合并并发请求(in-flight dedupe), 只打一次 D1
+// fn 抛错时若有旧值则继续沿用旧值(stale-on-error)。
+function memoStale(key, ttlMs, fn, ctx) {
   const now = Date.now();
   const hit = memoStore.get(key);
-  if (hit && hit.exp > now) return hit.val;
-  try {
-    const val = await fn();
-    memoStore.set(key, { val, exp: now + ttlMs });
-    if (memoStore.size > 300) memoStore.delete(memoStore.keys().next().value);
-    return val;
-  } catch (e) {
-    if (hit) { console.error('memoStale fallback:', key, e && e.message); return hit.val; }
-    throw e;
+  if (hit && hit.exp > now) return Promise.resolve(hit.val);
+  if (hit) {
+    if (!hit.refreshing) {
+      hit.refreshing = true;
+      const p = Promise.resolve().then(fn).then(val => {
+        memoUnitSet(key, val, ttlMs);
+      }).catch(e => {
+        console.error('memoStale refresh:', key, e && e.message);
+      }).finally(() => {
+        const cur = memoStore.get(key);
+        if (cur) cur.refreshing = false;
+      });
+      if (ctx && ctx.waitUntil) { try { ctx.waitUntil(p); } catch (e) {} }
+    }
+    return Promise.resolve(hit.val);
   }
+  if (memoInflight.has(key)) return memoInflight.get(key);
+  const p = Promise.resolve().then(fn).then(val => {
+    memoUnitSet(key, val, ttlMs);
+    return val;
+  }).finally(() => memoInflight.delete(key));
+  memoInflight.set(key, p);
+  return p;
+}
+// 通用超时: D1/Cache API/上游 fetch 偶发挂起时, 节点代理不能无限等。
+function withTimeout(promise, ms, label) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('timeout:' + (label || 'op'))), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+const ROUTE_CACHE_TIMEOUT_MS = 600;
+const ROUTE_DB_TIMEOUT_MS = 1200;
+const SCHEMA_INIT_TIMEOUT_MS = 3000;
+const ROUTE_TOKEN_TIMEOUT_MS = 500;
+// 路由/配置边缘缓存: 固定 key 主机, 不能带请求域名(面板预热与节点读取必须命中同一 key)。
+const ROUTE_CACHE_ORIGIN = 'https://route-cache.internal';
+const ROUTE_CACHE_TTL_SEC = 600;
+const routeStaleStore = new Map();
+function rememberRouteStale(prefix, route) {
+  if (!prefix || !route) return;
+  if (routeStaleStore.size >= 200) routeStaleStore.delete(routeStaleStore.keys().next().value);
+  routeStaleStore.set(prefix, route);
+}
+function getRouteStale(prefix) {
+  return routeStaleStore.get(prefix) || null;
+}
+async function purgeRouteCacheTop(prefix) {
+  if (!prefix) return;
+  // 同 isolate 的兜底副本也要清掉，否则 D1 抖动时可能把已删除/改名的旧路由再吐出来。
+  routeStaleStore.delete(String(prefix));
+  if (typeof caches === 'undefined' || !caches.default) return;
+  try {
+    await caches.default.delete(new Request('https://route-cache.internal/r2/' + encodeURIComponent(String(prefix)) + '.json'));
+  } catch (e) {}
+}
+// cron/定时预热: 在本 Worker 的 placement 机房把全部路由写进 Cache API,
+// 冷 isolate 首包只读 Cache API, 不再等 D1。
+async function warmAllRoutesTop(env) {
+  if (!env || !env.DB || typeof caches === 'undefined' || !caches.default) return;
+  try {
+    const { results } = await env.DB.prepare('SELECT prefix, target, mode, cache_img, custom_ip, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct, owner FROM routes').all();
+    for (const row of (results || [])) {
+      if (!row || !row.prefix) continue;
+      try {
+        await caches.default.put(new Request('https://route-cache.internal/r2/' + encodeURIComponent(String(row.prefix)) + '.json'), new Response(JSON.stringify(row), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=600' }
+        }));
+      } catch (e) {}
+    }
+  } catch (e) {}
 }
 function memoDel(...keys) { for (const k of keys) memoStore.delete(k); }
 function memoDelPrefix(prefix) { for (const k of Array.from(memoStore.keys())) { if (k.indexOf(prefix) === 0) memoStore.delete(k); } }
@@ -190,6 +285,8 @@ async function saveRouteConfig(env, data, prefix, oldRow, owner = '') {
       .bind(prefix, ...Object.values(cfg), String(owner)).run();
   }
   memoDelPrefix('route:');
+  await purgeRouteCacheTop(prefix);
+  if (oldRow && oldRow.prefix && oldRow.prefix !== prefix) await purgeRouteCacheTop(oldRow.prefix);
 }
 // 路由表及其关联表的完整初始化(三处入口共用,避免各自初始化不全却共用一个"已完成"标记)
 function ensureRoutesSchema(env) {
@@ -412,12 +509,487 @@ async function ensureUsersSchema(env) {
 // 用户列表内存缓存 15 秒(写操作后由 memoDel('panel_users') 失效);反代热路径和会话校验共用
 async function getUsersCached(env) {
   if (!env || !env.DB) return [];
-  return await memoStale('panel_users', 15000, async () => {
+  return await memoStale('panel_users', 60000, async () => {
     await ensureUsersSchema(env);
     const r = await env.DB.prepare('SELECT id, name, suffix, pass_hash, max_nodes, can_ka, enabled FROM panel_users').all();
     return r.results || [];
   });
 }
+// ============ Emby 子用户（独立账号，播放器登录用） ============
+// 与面板用户完全分离：emby_subusers 独立表、独立密码，不碰 panel_users。
+// 子用户只拥有自己的观看状态（emby_watch），上游仍共用节点配置的 Emby 账号。
+const SUB_TOKEN_TTL_MS = 30 * 86400000;
+const SUB_PROGRESS_STEP_MS = 30000;
+const SUB_UPSTREAM_TTL_MS = 6 * 3600000;
+let subSchemaReady = false;
+const subProgressWrites = new Map();
+const subUpstreamCache = new Map();
+
+async function ensureSubSchema(env) {
+  if (subSchemaReady || !env || !env.DB) return;
+  await env.DB.exec(`CREATE TABLE IF NOT EXISTS emby_subusers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT DEFAULT '', username TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL, enabled INTEGER DEFAULT 1, note TEXT DEFAULT '', node_prefix TEXT NOT NULL DEFAULT '', node_prefixes TEXT NOT NULL DEFAULT '[]', created_at TEXT DEFAULT CURRENT_TIMESTAMP, last_login TEXT DEFAULT '')`);
+  try {
+    const cols = await env.DB.prepare('PRAGMA table_info(emby_subusers)').all();
+    const names = (cols.results || []).map(c => String(c.name));
+    if (!names.includes('node_prefix')) await env.DB.exec("ALTER TABLE emby_subusers ADD COLUMN node_prefix TEXT NOT NULL DEFAULT ''");
+    if (!names.includes('node_prefixes')) await env.DB.exec("ALTER TABLE emby_subusers ADD COLUMN node_prefixes TEXT NOT NULL DEFAULT '[]'");
+    const oldRows = await env.DB.prepare("SELECT id, node_prefix FROM emby_subusers WHERE IFNULL(node_prefix, '') <> '' AND (node_prefixes IS NULL OR node_prefixes = '' OR node_prefixes = '[]')").all();
+    for (const r of (oldRows.results || [])) {
+      await env.DB.prepare('UPDATE emby_subusers SET node_prefixes = ? WHERE id = ?').bind(JSON.stringify([String(r.node_prefix)]), r.id).run();
+    }
+  } catch (e) {}
+  await env.DB.exec(`CREATE TABLE IF NOT EXISTS emby_tokens (token_hash TEXT PRIMARY KEY, prefix TEXT NOT NULL, subuser_id INTEGER NOT NULL, virtual_user_id TEXT NOT NULL, upstream_token TEXT NOT NULL, upstream_user_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL)`);
+  await env.DB.exec(`CREATE TABLE IF NOT EXISTS emby_watch (prefix TEXT NOT NULL, group_key TEXT NOT NULL, item_id TEXT NOT NULL, kind TEXT DEFAULT 'progress', title TEXT DEFAULT '', position_ticks INTEGER DEFAULT 0, runtime_ticks INTEGER DEFAULT 0, played INTEGER DEFAULT 0, series_id TEXT DEFAULT '', season_id TEXT DEFAULT '', series_name TEXT DEFAULT '', type TEXT DEFAULT '', index_number INTEGER, parent_index_number INTEGER, updated_at INTEGER DEFAULT 0, PRIMARY KEY (prefix, group_key, item_id))`);
+  await env.DB.exec(`CREATE INDEX IF NOT EXISTS idx_emby_watch_group ON emby_watch(prefix, group_key, updated_at)`);
+  subSchemaReady = true;
+}
+
+function subRandomHex(n) {
+  const a = crypto.getRandomValues(new Uint8Array(n));
+  return Array.from(a).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function subMakePasswordHash(password) {
+  const salt = subRandomHex(16);
+  const key = await crypto.subtle.importKey('raw', _te.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: _te.encode(salt), iterations: 100000, hash: 'SHA-256' }, key, 256);
+  return 'pbkdf2$100000$' + salt + '$' + Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function subVerifyPassword(password, stored) {
+  const raw = String(stored || '');
+  if (!raw.startsWith('pbkdf2$')) return false;
+  const parts = raw.split('$');
+  if (parts.length !== 4) return false;
+  const iterations = parseInt(parts[1], 10) || 0;
+  if (iterations < 1000 || iterations > 500000) return false;
+  try {
+    const key = await crypto.subtle.importKey('raw', _te.encode(String(password)), 'PBKDF2', false, ['deriveBits']);
+    const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: _te.encode(parts[2]), iterations, hash: 'SHA-256' }, key, 256);
+    const got = Array.from(new Uint8Array(bits)).map(b => b.toString(16).padStart(2, '0')).join('');
+    return timingSafeEq(got, parts[3]);
+  } catch (e) { return false; }
+}
+function subExtractToken(request, url) {
+  const h = request.headers;
+  const direct = h.get('x-emby-token') || h.get('x-mediabrowser-token');
+  if (direct) return String(direct).trim();
+  const auth = h.get('x-emby-authorization') || h.get('authorization') || '';
+  let m = String(auth).match(/Bearer\s+([^\s,]+)/i);
+  if (m) return m[1];
+  m = String(auth).match(/(?:Token|X-Emby-Token)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^,\s]+))/i);
+  if (m) return m[1] || m[2] || m[3];
+  for (const [k, v] of url.searchParams) {
+    if (['api_key', 'x-emby-token', 'x-mediabrowser-token', 'access_token', 'token'].includes(String(k).toLowerCase()) && v) return String(v).trim();
+  }
+  return '';
+}
+async function subTokenHash(token) { return await sha256Hex('emby-sub-token:' + String(token || '')); }
+async function subVirtualUserId(userId) { return (await sha256Hex('emby-sub-user:' + String(userId || ''))).slice(0, 32); }
+function subGroupKey(userId) { return 's:' + String(userId || ''); }
+function subNodeList(row) {
+  let list = [];
+  try {
+    const parsed = JSON.parse(String((row && row.node_prefixes) || '[]'));
+    if (Array.isArray(parsed)) list = parsed;
+  } catch (e) {}
+  if (!list.length && row && row.node_prefix) list = [row.node_prefix];
+  return Array.from(new Set(list.map(x => String(x || '').trim()).filter(Boolean)));
+}
+function subRewriteUserIdInPath(path, virtualId, realId) {
+  if (!virtualId || !realId) return path;
+  return String(path || '').split('/').map(seg => seg === virtualId ? realId : seg).join('/');
+}
+function subApplyAuthToHeaders(headers, auth) {
+  if (!auth) return;
+  const rep = (v) => String(v).split(auth.token).join(auth.realToken).split(auth.virtualUserId).join(auth.realUserId);
+  for (const name of ['x-emby-token', 'x-mediabrowser-token', 'x-emby-authorization', 'authorization', 'x-emby-userid', 'x-mediabrowser-userid']) {
+    const v = headers.get(name);
+    if (v) headers.set(name, rep(v));
+  }
+  const cookie = headers.get('cookie');
+  if (cookie && cookie.includes(auth.token)) headers.set('cookie', rep(cookie));
+  if (!headers.get('x-emby-token')) headers.set('x-emby-token', auth.realToken);
+}
+async function resolveSubAuth(env, request, url, prefix) {
+  const token = subExtractToken(request, url);
+  if (!token || token.indexOf('vsub_') !== 0) return null;
+  await ensureSubSchema(env);
+  const row = await env.DB.prepare('SELECT * FROM emby_tokens WHERE token_hash = ?').bind(await subTokenHash(token)).first();
+  if (!row || String(row.prefix) !== String(prefix) || Number(row.expires_at) < Date.now()) return null;
+  const u = await env.DB.prepare('SELECT id, name, username, enabled, node_prefix, node_prefixes FROM emby_subusers WHERE id = ?').bind(row.subuser_id).first();
+  if (!u || !u.enabled) return null;
+  if (!subNodeList(u).includes(String(prefix))) return null;
+  return { token, row, user: u, group: subGroupKey(u.id), realToken: String(row.upstream_token), realUserId: String(row.upstream_user_id), virtualUserId: String(row.virtual_user_id) };
+}
+function subAuthHeader(token) {
+  const parts = [];
+  if (token) parts.push('Token="' + String(token).replace(/"/g, '') + '"');
+  parts.push('Client="CFProxy"');
+  parts.push('Device="Server"');
+  parts.push('DeviceId="cf-sub-' + String(CURRENT_VERSION).replace(/[^a-zA-Z0-9._-]/g, '') + '"');
+  parts.push('Version="' + String(CURRENT_VERSION).replace(/"/g, '') + '"');
+  return { 'X-Emby-Authorization': 'MediaBrowser ' + parts.join(', ') };
+}
+function subApiCandidates(target, apiPath) {
+  const base = String(target || '').split(',')[0].trim().replace(/\/+$/, '');
+  if (!base) return [];
+  const out = [base + apiPath];
+  try {
+    const u = new URL(base);
+    const p = u.pathname.replace(/\/+$/, '');
+    if (/\/emby$/i.test(p)) out.push(u.origin + p.replace(/\/emby$/i, '') + apiPath);
+    else out.push(u.origin + p + '/emby' + apiPath);
+  } catch (e) {}
+  return Array.from(new Set(out));
+}
+async function subUpstreamFetch(route, apiPath, token, init) {
+  let last = null;
+  for (const u of subApiCandidates(route && route.target, apiPath)) {
+    try {
+      const headers = new Headers((init && init.headers) || {});
+      if (token) {
+        headers.set('X-Emby-Token', token);
+        headers.set('X-MediaBrowser-Token', token);
+        const ah = subAuthHeader(token)['X-Emby-Authorization'];
+        headers.set('X-Emby-Authorization', ah);
+      } else {
+        const ah = subAuthHeader('')['X-Emby-Authorization'];
+        headers.set('X-Emby-Authorization', ah);
+      }
+      headers.set('User-Agent', 'CFProxy/' + CURRENT_VERSION);
+      const r = await fetch(u, Object.assign({}, init || {}, { headers, signal: AbortSignal.timeout(20000) }));
+      if (r.ok) return r;
+      last = r;
+    } catch (e) { last = e; }
+  }
+  if (last instanceof Response) return last;
+  throw new Error('上游请求失败：' + String((last && last.message) || last || 'unknown'));
+}
+async function subFetchJson(route, apiPath, token, init) {
+  const r = await subUpstreamFetch(route, apiPath, token, init);
+  const text = await r.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) {}
+  return { status: r.status, ok: r.ok, data, text };
+}
+async function subResolveUpstream(env, route) {
+  const key = String((route && route.prefix) || '');
+  const cached = subUpstreamCache.get(key);
+  if (cached && Date.now() - cached.ts < SUB_UPSTREAM_TTL_MS) return cached;
+  let token = String((route && route.ka_token) || '').trim();
+  let user = null;
+  let authResult = null;
+  if (!token && route && route.node_user) {
+    const r = await subFetchJson(route, '/Users/AuthenticateByName', '', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'CFProxy/' + CURRENT_VERSION },
+      body: JSON.stringify({ Username: String(route.node_user), Pw: String(route.node_pass || '') }),
+    });
+    if (!r.ok || !r.data || !r.data.AccessToken) throw new Error('上游账号登录失败 HTTP ' + r.status);
+    token = String(r.data.AccessToken);
+    authResult = r.data;
+    user = r.data.User || null;
+  }
+  if (!token) throw new Error('节点未配置上游账号密码或 API Key');
+  let userId = user && user.Id ? String(user.Id) : '';
+  if (!userId) {
+    for (const p of ['/Users/Me', '/Users']) {
+      try {
+        const r = await subFetchJson(route, p, token);
+        if (!r.ok || !r.data) continue;
+        if (Array.isArray(r.data)) {
+          const hit = r.data.find(x => x && x.Id);
+          if (hit) { user = hit; userId = String(hit.Id); break; }
+        } else if (r.data.Id) {
+          user = r.data; userId = String(r.data.Id); break;
+        }
+      } catch (e) {}
+    }
+  }
+  if (!userId) throw new Error('无法获取上游 Emby 用户 ID');
+  const out = { token, userId, user: user || { Id: userId, Name: '' }, authResult, target: String(route && route.target || ''), ts: Date.now() };
+  subUpstreamCache.set(key, out);
+  return out;
+}
+async function subHandleLogin(env, request, route, prefix, url) {
+  let body = {};
+  try { body = await request.clone().json(); } catch (e) {}
+  const username = String(body.Username || body.username || body.UserName || url.searchParams.get('Username') || url.searchParams.get('username') || '').trim();
+  const password = String(body.Pw || body.PW || body.Password || body.password || url.searchParams.get('Pw') || url.searchParams.get('Password') || '');
+  if (!username) return null;
+  await ensureSubSchema(env);
+  const child = await env.DB.prepare('SELECT * FROM emby_subusers WHERE LOWER(username) = LOWER(?)').bind(username).first();
+  if (!child) return null; // 原站真实账号继续走原有透传逻辑
+  const fail = (msg, status) => new Response(JSON.stringify({ error: msg }), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+  if (!child.enabled) return fail('该子用户已停用', 403);
+  if (!subNodeList(child).includes(String(prefix))) return fail('该子用户不属于当前节点', 403);
+  if (!(await subVerifyPassword(password, child.pass_hash))) return fail('Invalid username or password', 401);
+  let upstream;
+  try { upstream = await subResolveUpstream(env, route); }
+  catch (e) { return fail('上游账号不可用：' + String((e && e.message) || e), 502); }
+  const virtualUserId = await subVirtualUserId(child.id);
+  const virtualToken = 'vsub_' + subRandomHex(24);
+  await ensureSubSchema(env);
+  await env.DB.prepare('INSERT OR REPLACE INTO emby_tokens (token_hash, prefix, subuser_id, virtual_user_id, upstream_token, upstream_user_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(await subTokenHash(virtualToken), prefix, String(child.id), virtualUserId, upstream.token, upstream.userId, Date.now() + SUB_TOKEN_TTL_MS, Date.now()).run();
+  let out = upstream.authResult ? JSON.parse(JSON.stringify(upstream.authResult)) : { AccessToken: upstream.token, ServerId: '', User: upstream.user || { Id: upstream.userId } };
+  out.AccessToken = virtualToken;
+  out.User = Object.assign({}, out.User || upstream.user || { Id: upstream.userId }, { Id: virtualUserId, Name: child.name || child.username || username });
+  out.User.Policy = Object.assign({}, out.User.Policy || {}, { IsAdministrator: false });
+  if (out.SessionInfo && typeof out.SessionInfo === 'object') {
+    out.SessionInfo.UserId = virtualUserId;
+    out.SessionInfo.UserName = child.name || child.username || username;
+  }
+  try { await env.DB.prepare("UPDATE emby_subusers SET last_login = datetime('now', '+8 hours') WHERE id = ?").bind(child.id).run(); } catch (e) {}
+  const text = JSON.stringify(out).split(upstream.token).join(virtualToken).split(upstream.userId).join(virtualUserId);
+  return new Response(text, { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+}
+async function subSaveWatch(env, prefix, group, rec) {
+  await ensureSubSchema(env);
+  const now = Date.now();
+  const kind = String(rec.kind || 'progress');
+  const played = rec.played === undefined ? (kind === 'stop' ? 0 : 0) : (rec.played ? 1 : 0);
+  await env.DB.prepare(`INSERT INTO emby_watch (prefix, group_key, item_id, kind, title, position_ticks, runtime_ticks, played, series_id, season_id, series_name, type, index_number, parent_index_number, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(prefix, group_key, item_id) DO UPDATE SET
+      kind = excluded.kind,
+      title = COALESCE(NULLIF(excluded.title, ''), emby_watch.title),
+      position_ticks = CASE WHEN excluded.kind = 'playing' AND emby_watch.position_ticks > 0 THEN emby_watch.position_ticks ELSE excluded.position_ticks END,
+      runtime_ticks = COALESCE(NULLIF(excluded.runtime_ticks, 0), emby_watch.runtime_ticks),
+      played = excluded.played,
+      series_id = COALESCE(NULLIF(excluded.series_id, ''), emby_watch.series_id),
+      season_id = COALESCE(NULLIF(excluded.season_id, ''), emby_watch.season_id),
+      series_name = COALESCE(NULLIF(excluded.series_name, ''), emby_watch.series_name),
+      type = COALESCE(NULLIF(excluded.type, ''), emby_watch.type),
+      index_number = COALESCE(excluded.index_number, emby_watch.index_number),
+      parent_index_number = COALESCE(excluded.parent_index_number, emby_watch.parent_index_number),
+      updated_at = excluded.updated_at`)
+    .bind(prefix, group, String(rec.item_id || ''), kind, String(rec.title || ''), Math.max(0, parseInt(rec.position_ticks, 10) || 0), Math.max(0, parseInt(rec.runtime_ticks, 10) || 0), played,
+      String(rec.series_id || ''), String(rec.season_id || ''), String(rec.series_name || ''), String(rec.type || ''),
+      Number.isFinite(parseInt(rec.index_number, 10)) ? parseInt(rec.index_number, 10) : null,
+      Number.isFinite(parseInt(rec.parent_index_number, 10)) ? parseInt(rec.parent_index_number, 10) : null, now).run();
+}
+async function subRecordWatch(env, request, prefix, group, remainingPath) {
+  if (!env || !env.DB || request.method !== 'POST' || !/\/Sessions\/Playing/i.test(String(remainingPath))) return;
+  let body;
+  try { body = await request.clone().json(); } catch (e) { return; }
+  const itemId = String(body.ItemId || body.ItemID || '');
+  if (!itemId) return;
+  const isStopped = /\/Sessions\/Playing\/Stopped\/?$/i.test(String(remainingPath));
+  const isProgress = /\/Sessions\/Playing\/Progress/i.test(String(remainingPath));
+  if (isProgress && body.IsPaused) return;
+  const key = prefix + '|' + group + '|' + itemId;
+  if (isProgress && !isStopped) {
+    const last = subProgressWrites.get(key) || 0;
+    if (Date.now() - last < SUB_PROGRESS_STEP_MS) return;
+    subProgressWrites.set(key, Date.now());
+    if (subProgressWrites.size > 2000) {
+      const cutoff = Date.now() - 10 * 60 * 1000;
+      for (const [k, ts] of subProgressWrites) if (ts < cutoff) subProgressWrites.delete(k);
+    }
+  }
+  const runtime = Math.max(0, parseInt(body.RunTimeTicks, 10) || 0);
+  let pos = Math.max(0, parseInt(body.PositionTicks, 10) || 0);
+  let played = 0;
+  if (isStopped) {
+    played = runtime > 0 && pos / runtime >= 0.9 ? 1 : 0;
+    if (played) pos = 0;
+  }
+  await subSaveWatch(env, prefix, group, {
+    item_id: itemId, kind: isStopped ? 'stop' : (isProgress ? 'progress' : 'playing'),
+    title: body.ItemName || body.Name || '', position_ticks: pos, runtime_ticks: runtime, played,
+    series_id: body.SeriesId || '', season_id: body.SeasonId || '', series_name: body.SeriesName || '',
+    type: body.Type || '', index_number: body.IndexNumber, parent_index_number: body.ParentIndexNumber,
+  });
+}
+async function subWatchRows(env, prefix, group) {
+  await ensureSubSchema(env);
+  const r = await env.DB.prepare('SELECT * FROM emby_watch WHERE prefix = ? AND group_key = ?').bind(prefix, group).all();
+  return r.results || [];
+}
+function subOverlayUserDataObj(ud, rec) {
+  if (!ud || typeof ud !== 'object') return;
+  if (!rec) {
+    ud.PlaybackPositionTicks = 0;
+    ud.Played = false;
+    ud.IsFavorite = false;
+    ud.PlayedPercentage = 0;
+    ud.PlayCount = 0;
+    ud.LastPlayedDate = null;
+    ud.UnplayedItemCount = 0;
+    if ('ResumePositionTicks' in ud) ud.ResumePositionTicks = 0;
+    return;
+  }
+  const ticks = Math.max(0, parseInt(rec.position_ticks, 10) || 0);
+  const runtime = Math.max(0, parseInt(rec.runtime_ticks, 10) || 0);
+  const played = !!Number(rec.played);
+  const pos = played ? 0 : ticks;
+  ud.PlaybackPositionTicks = pos;
+  ud.Played = played;
+  ud.IsFavorite = false;
+  ud.PlayCount = 0;
+  ud.LastPlayedDate = null;
+  ud.UnplayedItemCount = 0;
+  if ('ResumePositionTicks' in ud) ud.ResumePositionTicks = pos;
+  ud.PlayedPercentage = played ? 100 : (runtime > 0 ? Math.min(100, Math.round((pos / runtime) * 100)) : 0);
+}
+function subOverlayItem(item, rec) {
+  if (!item || typeof item !== 'object') return;
+  if (!item.UserData || typeof item.UserData !== 'object') item.UserData = {};
+  subOverlayUserDataObj(item.UserData, rec);
+}
+function subApplyOverlayToJson(data, recMap) {
+  const walk = (v, depth) => {
+    if (!v || typeof v !== 'object' || depth > 12) return;
+    if (Array.isArray(v)) { v.forEach(x => walk(x, depth + 1)); return; }
+    if (v.Id && v.UserData && typeof v.UserData === 'object') subOverlayItem(v, recMap.get(String(v.Id)) || null);
+    if (v.ItemId && v.UserData && typeof v.UserData === 'object' && !v.Id) subOverlayItem(v, recMap.get(String(v.ItemId)) || null);
+    for (const k of Object.keys(v)) {
+      if (k === 'UserData') continue;
+      walk(v[k], depth + 1);
+    }
+  };
+  walk(data, 0);
+}
+function subListItemForClient(item, rec) {
+  const copy = JSON.parse(JSON.stringify(item || {}));
+  subOverlayItem(copy, rec || null);
+  if (rec && rec.runtime_ticks && !copy.RunTimeTicks) copy.RunTimeTicks = parseInt(rec.runtime_ticks, 10) || 0;
+  return copy;
+}
+const SUB_LIST_FIELDS = 'RunTimeTicks,SeriesInfo,PrimaryImageAspectRatio,ImageTags,ParentId,IndexNumber,ParentIndexNumber,SeriesId,SeasonId,SeriesName,SeasonName,Type,IsFolder,MediaSources,MediaStreams,Overview,Genres,ProductionYear,OfficialRating,CommunityRating,Path,Container';
+async function subFetchItemsByIds(env, route, upstream, ids) {
+  const unique = Array.from(new Set((ids || []).map(String).filter(Boolean)));
+  const out = new Map();
+  if (!unique.length) return out;
+  for (let i = 0; i < unique.length; i += 40) {
+    const chunk = unique.slice(i, i + 40);
+    const params = new URLSearchParams({ Ids: chunk.join(','), Fields: SUB_LIST_FIELDS, EnableImageTypes: 'Primary,Backdrop,Thumb', ImageTypeLimit: '3', Limit: String(chunk.length), Recursive: 'true' });
+    try {
+      const r = await subFetchJson(route, `/Users/${encodeURIComponent(upstream.userId)}/Items?${params}`, upstream.token);
+      for (const item of (r.data && Array.isArray(r.data.Items) ? r.data.Items : [])) if (item && item.Id) out.set(String(item.Id), item);
+    } catch (e) {}
+  }
+  return out;
+}
+function subQueryInt(url, name, fallback, max) {
+  const n = parseInt(url.searchParams.get(name), 10);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.min(n, max || 1000);
+}
+async function subBuildResume(env, route, upstream, prefix, group, url) {
+  const rows = (await subWatchRows(env, prefix, group)).filter(r => !Number(r.played) && Number(r.position_ticks) > 0).sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
+  const start = subQueryInt(url, 'StartIndex', 0, 100000);
+  const limit = subQueryInt(url, 'Limit', 12, 200);
+  const totalKeys = new Set(rows.map(r => r.series_id ? 's:' + r.series_id : 'i:' + r.item_id));
+  const candidates = rows.slice(start, Math.min(rows.length, start + Math.max(limit * 4, 60)));
+  const meta = await subFetchItemsByIds(env, route, upstream, candidates.map(r => r.item_id));
+  const items = [];
+  const seen = new Set();
+  for (const rec of candidates) {
+    const item = meta.get(String(rec.item_id));
+    if (!item) continue;
+    const key = rec.series_id ? 's:' + rec.series_id : (item.SeriesId ? 's:' + item.SeriesId : 'i:' + rec.item_id);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push(subListItemForClient(item, rec));
+    if (items.length >= limit) break;
+  }
+  return { Items: items, TotalRecordCount: totalKeys.size, StartIndex: start };
+}
+async function subBuildPlayed(env, route, upstream, prefix, group, url) {
+  const rows = (await subWatchRows(env, prefix, group)).filter(r => Number(r.played)).sort((a, b) => Number(b.updated_at) - Number(a.updated_at));
+  const start = subQueryInt(url, 'StartIndex', 0, 100000);
+  const limit = subQueryInt(url, 'Limit', 12, 200);
+  const page = rows.slice(start, start + limit);
+  const meta = await subFetchItemsByIds(env, route, upstream, page.map(r => r.item_id));
+  const items = [];
+  for (const rec of page) {
+    const item = meta.get(String(rec.item_id));
+    if (item) items.push(subListItemForClient(item, rec));
+  }
+  return { Items: items, TotalRecordCount: rows.length, StartIndex: start };
+}
+async function subFetchSeriesEpisodes(route, upstream, seriesId) {
+  const params = new URLSearchParams({ UserId: upstream.userId, Limit: '500', Fields: SUB_LIST_FIELDS, SortBy: 'ParentIndexNumber,IndexNumber', SortOrder: 'Ascending' });
+  const r = await subFetchJson(route, `/Shows/${encodeURIComponent(seriesId)}/Episodes?${params}`, upstream.token);
+  return r.data && Array.isArray(r.data.Items) ? r.data.Items : [];
+}
+function subEpisodeRank(item) {
+  return (parseInt(item && item.ParentIndexNumber, 10) || 0) * 100000 + (parseInt(item && item.IndexNumber, 10) || 0);
+}
+async function subBuildNextUp(env, route, upstream, prefix, group, url) {
+  const all = (await subWatchRows(env, prefix, group)).filter(r => Number(r.played) || Number(r.position_ticks) > 0);
+  const meta = await subFetchItemsByIds(env, route, upstream, all.map(r => r.item_id));
+  const bySeries = new Map();
+  for (const rec of all) {
+    const item = meta.get(String(rec.item_id));
+    const seriesId = String(rec.series_id || (item && item.SeriesId) || '');
+    if (!seriesId) continue;
+    const season = parseInt(rec.parent_index_number, 10) || parseInt(item && item.ParentIndexNumber, 10) || 0;
+    const ep = parseInt(rec.index_number, 10) || parseInt(item && item.IndexNumber, 10) || 0;
+    const rank = season * 100000 + ep;
+    const time = Number(rec.updated_at) || 0;
+    const prev = bySeries.get(seriesId);
+    if (!prev || rank > prev.rank || (rank === prev.rank && time > prev.time)) bySeries.set(seriesId, { seriesId, rec, rank, time });
+  }
+  const filterSeries = String(url.searchParams.get('SeriesId') || '').trim();
+  let list = Array.from(bySeries.values()).sort((a, b) => b.time - a.time);
+  if (filterSeries) list = list.filter(x => x.seriesId === filterSeries);
+  const start = subQueryInt(url, 'StartIndex', 0, 100000);
+  const limit = subQueryInt(url, 'Limit', 12, 200);
+  const playedIds = new Set(all.filter(r => Number(r.played)).map(r => String(r.item_id)));
+  const results = [];
+  for (const entry of list.slice(0, Math.max(limit + start, 20))) {
+    let episodes;
+    try { episodes = await subFetchSeriesEpisodes(route, upstream, entry.seriesId); } catch (e) { continue; }
+    const sorted = episodes.filter(e => e && e.Id).slice().sort((a, b) => subEpisodeRank(a) - subEpisodeRank(b));
+    let idx = sorted.findIndex(e => String(e.Id) === String(entry.rec.item_id));
+    if (idx >= 0) idx += 1;
+    else idx = sorted.findIndex(e => subEpisodeRank(e) > entry.rank);
+    let next = null;
+    for (; idx >= 0 && idx < sorted.length; idx++) {
+      if (!playedIds.has(String(sorted[idx].Id))) { next = sorted[idx]; break; }
+    }
+    if (next) results.push(subListItemForClient(next, null));
+    if (results.length >= start + limit) break;
+  }
+  return { Items: results.slice(start, start + limit), TotalRecordCount: results.length, StartIndex: start };
+}
+function subListPath(pathname) {
+  return String(pathname || '').replace(/^\/emby(?=\/|$)/i, '').replace(/\/+$/, '');
+}
+function subDetectListKind(pathname, url) {
+  const p = subListPath(pathname);
+  if (/^\/Users\/[^/]+\/Items\/Resume$/i.test(p)) return 'resume';
+  if (/^\/Shows\/NextUp$/i.test(p)) return 'nextup';
+  if (/^\/Users\/[^/]+\/Items$/i.test(p)) {
+    const filters = String(url.searchParams.get('Filters') || '').toLowerCase().split(',').map(x => x.trim());
+    if (filters.includes('isresumable')) return 'resume';
+    if (filters.includes('isplayed')) return 'played';
+  }
+  return '';
+}
+async function subHandleLocalList(env, route, upstream, prefix, group, remainingPath, url) {
+  if (!upstream) return null;
+  const kind = subDetectListKind(remainingPath, url);
+  if (!kind) return null;
+  let data;
+  if (kind === 'resume') data = await subBuildResume(env, route, upstream, prefix, group, url);
+  else if (kind === 'nextup') data = await subBuildNextUp(env, route, upstream, prefix, group, url);
+  else data = await subBuildPlayed(env, route, upstream, prefix, group, url);
+  return data;
+}
+async function subHandlePlayedAction(env, request, prefix, group, remainingPath) {
+  const m = String(remainingPath || '').match(/\/Users\/[^/]+\/PlayedItems\/([^/]+)\/?$/i);
+  if (!m) return null;
+  const method = String(request.method || '').toUpperCase();
+  if (method !== 'POST' && method !== 'DELETE') return null;
+  const itemId = decodeURIComponent(m[1]);
+  const played = method === 'POST' ? 1 : 0;
+  await subSaveWatch(env, prefix, group, { item_id: itemId, kind: played ? 'played' : 'progress', position_ticks: 0, runtime_ticks: 0, played });
+  return new Response(JSON.stringify({ Played: !!played, PlaybackPositionTicks: 0, PlayedPercentage: played ? 100 : 0, PlayCount: 0, IsFavorite: false, UnplayedItemCount: 0 }), { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+}
+
 // 关闭 Smart Placement / 回边缘:Cloudflare multipart 设置接口的 placement.mode 只接受 "smart",
 // 不存在 "off"——直接传 {mode:"off"} 会被 CF 判为 invalid placement mode。
 // 回到"离访客最近的边缘节点"的官方做法是:用一份【不带 placement】的全量 multipart 重传脚本。
@@ -543,8 +1115,8 @@ let routesSchemaReady = false;
 let lastLogsCleanAt = 0;
 const BANDWIDTH_CACHE_TTL = 120000; // 带宽统计内存缓存:2 分钟
 const bandwidthCache = new Map();
-const GITHUB_RAW_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/refs/heads/main/worker.js";
-const CHANGELOG_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/refs/heads/main/changelog.json";
+const GITHUB_RAW_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/main/worker.js";
+const CHANGELOG_URL = "https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/main/changelog.json";
 
 // ============ 边缘缓存全局配置(可在此关闭) ============
 // EDGE_CACHE_STATIC_TTL:静态资源(图片/js/css/字体)边缘缓存秒数(默认 1 天,与旧版一致)
@@ -594,6 +1166,7 @@ const I = {
   target:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></svg>',
   arrowdown:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
   robot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9.5" cy="13" r="1" fill="currentColor"/><circle cx="14.5" cy="13" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>',
+  users:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14a5.5 5.5 0 0 1 3.5 5.1"/></svg>',
   spy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/><path d="M9.5 14c1 .8 4 .8 5 0"/></svg>',
   flask:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8V3"/><path d="M7 15h10"/></svg>',
   broom:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l8 8M11 11l8-8M4 20l7-7 1 1-7 7-2-1z"/><path d="M6 8l4 4"/></svg>',
@@ -946,6 +1519,11 @@ const CSS_COMMON = `
     body.dark .search-input{background:rgba(11,18,32,.7);border-color:rgba(0,229,255,.1)}
     body.dark .search-input:focus{border-color:var(--primary-2);box-shadow:0 0 0 3px rgba(0,229,255,.1), 0 0 16px rgba(0,229,255,.12)}
     .ip-checkbox{width:18px;height:18px;cursor:pointer;accent-color:var(--primary)}
+    .liquid-switch{position:relative;width:48px;height:28px;border:0;border-radius:999px;background:var(--border-strong,#cbd5e1);padding:0;cursor:pointer;flex:0 0 auto;transition:background .18s}
+    .liquid-switch::after{content:'';position:absolute;top:3px;left:3px;width:22px;height:22px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .18s}
+    .liquid-switch[aria-checked="true"]{background:var(--primary)}
+    .liquid-switch[aria-checked="true"]::after{transform:translateX(20px)}
+    .liquid-switch:focus-visible{outline:3px solid color-mix(in srgb,var(--primary) 32%,transparent);outline-offset:2px}
     .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:center}
 
     /* 节点页工具条 */
@@ -1023,6 +1601,55 @@ const CSS_COMMON = `
     .modal-head .close-x svg{width:19px;height:19px}
     @keyframes dsModalIn{from{opacity:0;transform:translateY(16px) scale(.98)}to{opacity:1;transform:translateY(0) scale(1)}}
 
+    /* 节点长表单：桌面侧边抽屉，手机全屏底部展开。 */
+    .node-drawer{--drawer-inset:24px;position:fixed;inset:var(--drawer-top,0px) 0 auto auto;width:min(720px,100%);height:var(--drawer-height,100dvh);max-width:none;max-height:none;margin:0;padding:0;border:0;border-left:1px solid var(--border);border-radius:20px 0 0 20px;background:var(--card);color:var(--text);box-shadow:var(--shadow-lg);overflow:hidden;transform:translateX(100%);transition:transform .24s cubic-bezier(.16,1,.3,1),display .24s allow-discrete,overlay .24s allow-discrete}
+    .node-drawer[open]{display:flex;flex-direction:column;transform:translateX(0)}
+    .node-drawer::backdrop{background:rgba(4,8,16,.48);opacity:0;transition:opacity .24s,display .24s allow-discrete,overlay .24s allow-discrete}
+    .node-drawer[open]::backdrop{opacity:1}
+    body:has(.node-drawer[open]){overflow:hidden}
+    .node-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:16px;flex:none;padding:max(16px,env(safe-area-inset-top)) var(--drawer-inset) 16px;border-bottom:1px solid var(--border)}
+    .node-drawer-head h2{display:flex;align-items:center;gap:10px;margin:0;font-size:20px;font-weight:700;line-height:1.4}
+    .node-drawer-head .close-x{display:grid;place-items:center;flex:none;width:44px;height:44px;padding:0;border:1px solid var(--border);border-radius:12px;background:var(--bg-soft);color:var(--text-sec);cursor:pointer}
+    .node-drawer-head .close-x svg{width:20px;height:20px}
+    .node-drawer #addForm{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;margin:0}
+    .node-drawer-scroll{display:flex;flex-direction:column;gap:20px;flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:24px var(--drawer-inset);scroll-padding-block:20px;scrollbar-color:var(--border-strong) transparent}
+    .node-drawer .form-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:stretch}
+    .node-drawer .form-row .field{min-width:0;justify-content:flex-end}
+    .node-drawer-basics>.field:last-child{grid-column:1/-1}
+    .node-drawer-section-title{margin:0;font-size:14px;font-weight:700;line-height:1.5}
+    .node-drawer-scroll>h3:not(:first-of-type){border-top:1px solid var(--border);padding-top:20px}
+    .node-drawer input:not([type=checkbox]),.node-drawer select{min-height:44px}
+    .node-drawer .target-input{width:100%;padding:11px 14px!important;border:1px solid var(--border);border-radius:var(--radius-sm);background:var(--bg-soft)!important;color:var(--text);font-size:14px}
+    .node-drawer-section{display:flex;flex-direction:column;gap:12px}
+    .node-drawer-section p{margin:0;font-size:12px;line-height:1.6;color:var(--text-sec)}
+    .node-drawer-preferences{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;align-items:start}
+    .node-drawer-icon{position:relative;min-width:0}
+    .node-drawer #iconSelectBtn{width:100%;min-height:44px;text-align:left}
+    .node-drawer #iconPickerPanel{position:static!important;width:100%;box-sizing:border-box;box-shadow:none!important}
+    .node-drawer #iconPickerPanel>div:first-child{flex-wrap:wrap}
+    .node-drawer #customIconUrlInput{flex-basis:100%!important;min-width:0}
+    .node-drawer #emosFields>.field~label,.node-drawer #emosFields>div:not(.field){grid-column:1/-1}
+    .node-drawer-footer{flex:none;display:flex;flex-direction:column;gap:12px;padding:16px var(--drawer-inset) max(16px,env(safe-area-inset-bottom));border-top:1px solid var(--border);background:var(--card)}
+    .node-drawer-feedback:not(:has(.show)){display:none}
+    .node-drawer-actions{display:flex;align-items:center;justify-content:flex-end;gap:12px}
+    .node-drawer-actions>button{min-height:44px;min-width:112px;justify-content:center;padding:12px 20px}
+    .node-drawer #toast{position:static;display:none;transform:none;max-width:none;width:100%;padding:10px 12px;border-radius:10px;text-align:left;font-size:13px;line-height:1.6;box-shadow:none;backdrop-filter:none;transition:none}
+    .node-drawer #toast.show{display:block}
+    .node-drawer :focus-visible{outline:2px solid var(--primary);outline-offset:3px;box-shadow:none!important}
+    #nodeModalTitle:focus{outline:none}
+    @starting-style{.node-drawer[open]{transform:translateX(100%)}.node-drawer[open]::backdrop{opacity:0}}
+    @media(max-width:640px),(max-width:900px) and (pointer:coarse){
+        .node-drawer{--drawer-inset:20px;inset:var(--drawer-top,0px) 0 auto;width:100%;border:0;border-radius:0;transform:translateY(100%)}
+        .node-drawer[open]{transform:translateY(0)}
+        .node-drawer-head{padding-left:max(var(--drawer-inset),env(safe-area-inset-left));padding-right:max(var(--drawer-inset),env(safe-area-inset-right))}
+        .node-drawer-scroll{padding:20px max(var(--drawer-inset),env(safe-area-inset-right)) 20px max(var(--drawer-inset),env(safe-area-inset-left))}
+        .node-drawer .form-row,.node-drawer-preferences{grid-template-columns:minmax(0,1fr)}
+        .node-drawer input:not([type=checkbox]),.node-drawer select{font-size:16px!important;min-width:0;max-width:100%}
+        .node-drawer-actions>button{flex:1;min-width:0}
+        @starting-style{.node-drawer[open]{transform:translateY(100%)}}
+    }
+    @media(prefers-reduced-motion:reduce){.node-drawer,.node-drawer::backdrop{transition:none}}
+
     /* ============ 视图切换 ============ */
     .page-view{display:none}
     .page-view.active{display:block;animation:dsFadeIn .32s var(--ease) forwards}
@@ -1038,6 +1665,7 @@ const CSS_COMMON = `
     .ds-dock-item.active{color:#fff;background:var(--primary-grad-2);box-shadow:0 4px 18px rgba(124,92,255,.4)}
     body.dark .ds-dock-item.active{background:linear-gradient(135deg,#00d4ff 0%,#3d7bff 100%);box-shadow:0 4px 20px rgba(0,213,255,.45), 0 0 26px rgba(0,213,255,.25)}
     .ds-dock-item.active svg,.ds-dock-item.active span{color:#fff;fill:#fff}
+    .ds-dock-item span{white-space:nowrap}
 
     /* ============ Toast（霓虹胶囊） ============ */
     #toast{position:fixed;top:-64px;left:50%;transform:translateX(-50%);background:rgba(13,17,28,.94);color:#fff;padding:12px 26px;border-radius:999px;font-size:14px;font-weight:600;transition:top .45s var(--ease);z-index:9999;backdrop-filter:blur(12px);text-align:center;max-width:90vw;word-wrap:break-word;box-shadow:0 8px 30px rgba(0,0,0,.4), 0 0 20px rgba(0,229,255,.1);border:1px solid rgba(0,229,255,.2);display:flex;align-items:center;gap:8px}
@@ -1273,7 +1901,7 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
 
   /* 底部 Dock:贴合安全区 */
   .ds-dock{bottom:calc(10px + env(safe-area-inset-bottom));width:calc(100% - 20px);padding:6px 4px;border-radius:22px}
-  .ds-dock-item{padding:8px 4px;font-size:10px;min-height:48px;border-radius:16px}
+  .ds-dock-item{padding:8px 2px;font-size:10px;min-height:48px;border-radius:16px}
   .ds-dock-item svg{width:19px;height:19px}
 
   .stat-pill{font-size:11.5px;padding:5px 11px}
@@ -1307,187 +1935,8 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
   .card:hover,.emby-card:hover,.mode-card:hover,.btn-submit:hover{transform:none!important}
 }
 
-/* ============================================================
-   APPLE 主题（可选）
-   仅覆盖颜色与材质；NEBULA 默认主题及现有布局、动效保持不变。
-   ============================================================ */
-html[data-panel-theme="apple"]{
-  background:#f5f5f7;
-}
-html[data-panel-theme="apple"].dark{
-  background:#000;
-}
-html[data-panel-theme="apple"] body{
-  --primary:#007aff;
-  --primary-2:#0a84ff;
-  --primary-hover:#006ee6;
-  --primary-soft:rgba(0,122,255,.11);
-  --primary-grad:linear-gradient(135deg,#0a84ff,#007aff);
-  --primary-grad-2:linear-gradient(135deg,#5e5ce6,#007aff);
-  --bg:#f5f5f7;
-  --bg-soft:#f2f2f7;
-  --bg-2:#e5e5ea;
-  --card:#fff;
-  --card-glass:rgba(255,255,255,.78);
-  --glass-border:rgba(255,255,255,.68);
-  --text:#1d1d1f;
-  --text-sec:#6e6e73;
-  --text-faint:#8e8e93;
-  --border:rgba(60,60,67,.14);
-  --border-strong:rgba(60,60,67,.24);
-  --success:#248a3d;
-  --success-soft:rgba(52,199,89,.12);
-  --warning:#b25000;
-  --warning-soft:rgba(255,159,10,.14);
-  --danger:#d70015;
-  --danger-soft:rgba(255,59,48,.11);
-  --info:#007aff;
-  --violet:#8944ab;
-  --shadow-sm:0 1px 2px rgba(0,0,0,.04),0 3px 10px rgba(0,0,0,.04);
-  --shadow:0 8px 30px rgba(0,0,0,.07);
-  --shadow-lg:0 24px 70px rgba(0,0,0,.16);
-  --glow:none;
-  background:#f5f5f7;
-}
-html[data-panel-theme="apple"] body.dark{
-  --primary:#0a84ff;
-  --primary-2:#64d2ff;
-  --primary-hover:#409cff;
-  --primary-soft:rgba(10,132,255,.17);
-  --primary-grad:linear-gradient(135deg,#0a84ff,#007aff);
-  --primary-grad-2:linear-gradient(135deg,#5e5ce6,#0a84ff);
-  --bg:#000;
-  --bg-soft:#1c1c1e;
-  --bg-2:#2c2c2e;
-  --card:#1c1c1e;
-  --card-glass:rgba(28,28,30,.76);
-  --glass-border:rgba(255,255,255,.16);
-  --text:#f5f5f7;
-  --text-sec:#a1a1a6;
-  --text-faint:#8e8e93;
-  --border:rgba(255,255,255,.11);
-  --border-strong:rgba(255,255,255,.2);
-  --success:#30d158;
-  --success-soft:rgba(48,209,88,.15);
-  --warning:#ffd60a;
-  --warning-soft:rgba(255,159,10,.17);
-  --danger:#ff453a;
-  --danger-soft:rgba(255,69,58,.16);
-  --info:#64d2ff;
-  --violet:#bf5af2;
-  --shadow-sm:0 2px 12px rgba(0,0,0,.2);
-  --shadow:0 12px 36px rgba(0,0,0,.28);
-  --shadow-lg:0 26px 80px rgba(0,0,0,.56);
-  background:#000 fixed;
-}
-html[data-panel-theme="apple"] body::before{
-  display:block;
-  background:radial-gradient(900px 520px at 8% -12%,rgba(10,132,255,.13),transparent 64%),radial-gradient(760px 460px at 106% 0%,rgba(191,90,242,.08),transparent 62%);
-}
-html[data-panel-theme="apple"] body::after,
-html[data-panel-theme="apple"] .dm-layer{
-  display:none;
-}
-html[data-panel-theme="apple"] .topbar,
-html[data-panel-theme="apple"] body.dark .topbar{
-  background:var(--card-glass);
-  border-bottom-color:var(--border);
-  box-shadow:0 1px 0 rgba(0,0,0,.04);
-}
-html[data-panel-theme="apple"] .card,
-html[data-panel-theme="apple"] .emby-card,
-html[data-panel-theme="apple"] .nodes-toolbar,
-html[data-panel-theme="apple"] .table-wrapper,
-html[data-panel-theme="apple"] body.dark .card,
-html[data-panel-theme="apple"] body.dark .emby-card,
-html[data-panel-theme="apple"] body.dark .nodes-toolbar,
-html[data-panel-theme="apple"] body.dark .table-wrapper{
-  background:var(--card)!important;
-  border-color:var(--border);
-  box-shadow:var(--shadow-sm);
-  backdrop-filter:none;
-  -webkit-backdrop-filter:none;
-}
-html[data-panel-theme="apple"] body.dark .hero-card{
-  background:radial-gradient(520px 240px at 92% -30%,rgba(10,132,255,.18),transparent 66%),var(--card)!important;
-}
-html[data-panel-theme="apple"] body.dark .hero-card h1,
-html[data-panel-theme="apple"] .glow-h{
-  background:none;
-  -webkit-text-fill-color:currentColor;
-  color:var(--text);
-  filter:none;
-  text-shadow:none;
-}
-html[data-panel-theme="apple"] .hero-card::before,
-html[data-panel-theme="apple"] .hero-card::after,
-html[data-panel-theme="apple"] .emby-card::after{
-  display:none;
-}
-html[data-panel-theme="apple"] body.dark .btn-submit{
-  background:var(--primary-grad);
-  box-shadow:0 6px 18px rgba(10,132,255,.24);
-}
-html[data-panel-theme="apple"] body.dark .btn-submit:hover{
-  box-shadow:0 8px 24px rgba(10,132,255,.3);
-}
-html[data-panel-theme="apple"] body.dark input[type=text],
-html[data-panel-theme="apple"] body.dark input[type=url],
-html[data-panel-theme="apple"] body.dark input[type=password],
-html[data-panel-theme="apple"] body.dark input[type=number],
-html[data-panel-theme="apple"] body.dark input[type=search],
-html[data-panel-theme="apple"] body.dark input[type=email],
-html[data-panel-theme="apple"] body.dark select,
-html[data-panel-theme="apple"] body.dark textarea{
-  color:var(--text)!important;
-  background:var(--bg-soft)!important;
-  border-color:var(--border)!important;
-}
-html[data-panel-theme="apple"] .ds-dock,
-html[data-panel-theme="apple"] body.dark .ds-dock{
-  background:var(--card-glass);
-  border-color:var(--glass-border);
-  box-shadow:0 14px 44px rgba(0,0,0,.16);
-}
-html[data-panel-theme="apple"] .ds-dock-item.active,
-html[data-panel-theme="apple"] body.dark .ds-dock-item.active{
-  color:#fff;
-  background:var(--primary-grad-2);
-  box-shadow:0 4px 16px rgba(10,132,255,.24);
-}
-html[data-panel-theme="apple"] .modal-box,
-html[data-panel-theme="apple"] body.dark .modal-box{
-  background:var(--card)!important;
-  border-color:var(--border);
-  box-shadow:var(--shadow-lg);
-}
-html[data-panel-theme="apple"] .section-head::before{
-  border-radius:50%;
-  transform:none;
-  background:var(--primary);
-  box-shadow:none;
-}
-html[data-panel-theme="apple"] .pf-line{
-  background:linear-gradient(90deg,transparent,var(--border-strong),transparent);
-}
-html[data-panel-theme="apple"] .pf-brand span{
-  background:none;
-  -webkit-text-fill-color:currentColor;
-  color:var(--text-sec);
-}
-html[data-panel-theme="apple"] #uiThemeToggle{
-  color:var(--primary);
-  background:var(--primary-soft);
-}
 
-@media (prefers-reduced-transparency:reduce){
-  html[data-panel-theme="apple"] .topbar,
-  html[data-panel-theme="apple"] .ds-dock{
-    background:var(--card);
-    backdrop-filter:none;
-    -webkit-backdrop-filter:none;
-  }
-}
+
 `
 
 
@@ -1574,6 +2023,7 @@ const I = {
   target:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></svg>',
   arrowdown:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
   robot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9.5" cy="13" r="1" fill="currentColor"/><circle cx="14.5" cy="13" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>',
+  users:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14a5.5 5.5 0 0 1 3.5 5.1"/></svg>',
   spy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/><path d="M9.5 14c1 .8 4 .8 5 0"/></svg>',
   flask:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8V3"/><path d="M7 15h10"/></svg>',
   broom:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l8 8M11 11l8-8M4 20l7-7 1 1-7 7-2-1z"/><path d="M6 8l4 4"/></svg>',
@@ -1651,16 +2101,17 @@ const HTML_UI = `
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>玛卡巴卡的反代面板</title>
-    <script>
-      try {
-        document.documentElement.setAttribute('data-panel-theme', localStorage.getItem('emby_proxy_theme') === 'apple' ? 'apple' : 'nebula');
-      } catch (e) {
-        document.documentElement.setAttribute('data-panel-theme', 'nebula');
-      }
-    </script>
     <style>${CSS_COMMON}</style>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://fastly.jsdelivr.net/npm/sortablejs@latest/Sortable.min.js"></script>
+    <script>window.Sortable||document.write('<script src="https://registry.npmmirror.com/sortablejs/1.15.6/files/Sortable.min.js"><\\/script>');</script>
+    <script src="https://fastly.jsdelivr.net/npm/chart.js"></script>
+    <script>window.Chart||document.write('<script src="https://registry.npmmirror.com/chart.js/4.4.7/files/dist/chart.umd.js"><\\/script>');</script>
+    <script>
+      // CDN 被墙/被拦截时降级为无拖拽排序、无图表，节点列表仍能正常展开。
+      window.Sortable = window.Sortable || { create: function () { return { destroy: function () {} }; } };
+      window.Chart = window.Chart || function () { return { destroy: function () {} }; };
+      window.Chart.defaults = window.Chart.defaults || {};
+    </script>
     <link rel="icon" type="image/jpeg" href="${EMBY_LOGO}">
     <script>
 const I = {
@@ -1696,6 +2147,7 @@ const I = {
   target:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></svg>',
   arrowdown:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12l7 7 7-7"/></svg>',
   robot:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M12 8V4M8 4h8"/><circle cx="9.5" cy="13" r="1" fill="currentColor"/><circle cx="14.5" cy="13" r="1" fill="currentColor"/><path d="M2 13v3M22 13v3"/></svg>',
+  users:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14a5.5 5.5 0 0 1 3.5 5.1"/></svg>',
   spy:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="11" r="7"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/><path d="M9.5 14c1 .8 4 .8 5 0"/></svg>',
   flask:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3h6M10 3v5L4.5 18a2 2 0 0 0 1.8 3h11.4a2 2 0 0 0 1.8-3L14 8V3"/><path d="M7 15h10"/></svg>',
   broom:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l8 8M11 11l8-8M4 20l7-7 1 1-7 7-2-1z"/><path d="M6 8l4 4"/></svg>',
@@ -1946,7 +2398,6 @@ function toSvg(s){
         <div class="topbar-center"></div>
         <div class="topbar-actions">
             <div class="tb-group"><button class="tb-icon-btn admin-only" id="tgEntryBtn" onclick="openTgPanel()" title="TG 签到" style="color:#ffd166;">${I.check}</button>
-                <button class="tb-icon-btn" id="uiThemeToggle" onclick="toggleUiTheme()" title="当前：星云主题，点击切换">${I.sparkles}</button>
                 <button class="tb-icon-btn" id="themeToggle" onclick="toggleDarkMode()" title="切换深色模式">${I.moon}</button>
                 <button class="tb-icon-btn admin-only" id="nodeReqBtn" onclick="openNodeReqModal()" title="节点申请" style="position:relative;">${I.robot}<span id="nodeReqBadge" style="display:none; position:absolute; top:-4px; right:-4px; background:#ff3b30; color:#fff; font-size:10px; font-weight:700; border-radius:999px; padding:1px 5px; min-width:16px; text-align:center;"></span></button>
                 <button class="tb-icon-btn" onclick="openDashboard()" title="数据统计">${I.chart}</button>
@@ -2196,6 +2647,17 @@ function toSvg(s){
 
         <div id="view-settings" class="page-view">
 
+            <div class="section-head">界面与性能</div>
+            <div class="card">
+                <div style="display:flex;align-items:center;gap:14px;justify-content:space-between;flex-wrap:wrap;">
+                    <div style="min-width:0;flex:1 1 220px;">
+                        <h2 style="margin:0 0 4px;font-size:16px;display:flex;align-items:center;gap:8px;">液态卡片效果</h2>
+                        <p style="margin:0;font-size:12.5px;color:var(--text-sec);line-height:1.6;">节点与模式卡片的动态流体质感。关闭后改为静态卡片，减少 GPU/CPU 占用；设置只保存在当前浏览器。</p>
+                    </div>
+                    <div id="liquidCardSwitch" class="liquid-switch" role="switch" tabindex="0" aria-checked="true" aria-label="液态卡片效果" onclick="toggleLiquidCards(this)" onkeydown="if(event.key===' '||event.key==='Enter'){event.preventDefault();toggleLiquidCards(this)}"></div>
+                </div>
+            </div>
+
             <div class="section-head">网络与状态</div>
 
             <div id="updateAlert" class="card" style="display:none; border-left:4px solid var(--success); background:var(--success-soft);">
@@ -2310,18 +2772,19 @@ function toSvg(s){
         </div>
     </div>
 
-    <div id="nodeModal" class="modal-mask" style="padding:max(64px, calc(env(safe-area-inset-top) + 48px)) 16px 150px;">
-        <div class="modal-box">
-            <div class="modal-head">
-                <h2 id="nodeModalTitle">${I.pencil} 添加节点</h2>
-                <button class="close-x" onclick="closeNodeModal()" title="关闭">${I.xmark}</button>
+    <dialog id="nodeModal" class="node-drawer" aria-labelledby="nodeModalTitle">
+            <div class="node-drawer-head">
+                <h2 id="nodeModalTitle" tabindex="-1" autofocus>${I.pencil} 添加节点</h2>
+                <button class="close-x" type="button" onclick="closeNodeModal()" title="关闭" aria-label="关闭节点配置">${I.xmark}</button>
             </div>
-            <form id="addForm" style="display:flex; flex-direction:column; gap:16px;">
+            <form id="addForm">
+              <div class="node-drawer-scroll">
                 <input type="hidden" id="oldPrefix" value="">
-                <div class="form-row">
-                    <div class="field"><label>节点备注</label><input type="text" id="remark" placeholder="如: Misaka服" required></div>
-                    <div class="field"><label>短路径后缀</label><input type="text" id="prefix" placeholder="如: misaka" required></div>
-                    <div class="field sub-lite"><label>反代模式</label>
+                <h3 class="node-drawer-section-title">基本信息</h3>
+                <div class="form-row node-drawer-basics">
+                    <div class="field"><label for="remark">节点备注</label><input type="text" id="remark" placeholder="如: Misaka服" required></div>
+                    <div class="field"><label for="prefix">短路径后缀</label><input type="text" id="prefix" placeholder="如: misaka" required></div>
+                    <div class="field sub-lite"><label for="mode">反代模式</label>
                         <select id="mode" onchange="toggleEmosFields()">
                             <option value="off">保守 (抹除IP)</option>
                             <option value="realip_only">严格 (透传IP)</option>
@@ -2331,34 +2794,36 @@ function toSvg(s){
                         </select>
                     </div>
                 </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:16px;">
-                    <div style="font-size:14px; font-weight:600; color:var(--text-sec); margin-bottom:12px;">服务器线路配置 (支持魔改分离版推流，支持无限条备用线路)</div>
+                <div class="node-drawer-section">
+                    <h3 class="node-drawer-section-title">服务器线路</h3>
+                    <p>支持魔改分离版推流，可添加多条备用线路。</p>
                     <div id="targetInputs" style="display:flex; flex-direction:column; gap:10px;">
-                        <input type="url" class="target-input" placeholder="主线路地址 (如: http://1.1.1.1:8096)" required oninput="handleTargetInputs()">
-                        <input type="url" class="target-input" placeholder="备用线路 1 (选填，主源挂掉时触发)" oninput="handleTargetInputs()">
+                        <input type="url" class="target-input" aria-label="主线路地址" placeholder="主线路地址 (如: http://1.1.1.1:8096)" required oninput="handleTargetInputs()">
+                        <input type="url" class="target-input" aria-label="备用线路 1" placeholder="备用线路 1 (选填，主源挂掉时触发)" oninput="handleTargetInputs()">
                     </div>
                 </div>
-                <div class="sub-lite" style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-start;">
-                    <div style="position:relative; flex:2; min-width:240px;">
-                        <div style="display:flex; gap:10px; align-items:center; background:var(--bg); padding:10px 14px; border-radius:12px; border:1px solid var(--border); flex:1; cursor:pointer; transition:border-color .2s;" onclick="toggleIconPicker(event)" id="iconSelectBtn">
+                <h3 class="node-drawer-section-title sub-lite">播放与转发</h3>
+                <div class="sub-lite node-drawer-preferences">
+                    <div class="node-drawer-icon">
+                        <button type="button" style="display:flex; gap:10px; align-items:center; background:var(--bg); padding:10px 14px; border-radius:12px; border:1px solid var(--border); cursor:pointer; transition:border-color .2s;" onclick="toggleIconPicker(event)" id="iconSelectBtn" aria-controls="iconPickerPanel">
                             <img id="iconPreview" src="" style="width:24px; height:24px; display:none; border-radius:4px; object-fit:cover;">
                             <span id="iconDefault" style="font-size:20px; line-height:1;">${I.film}</span>
                             <span id="iconSelectText" style="flex:1; color:var(--text-sec); font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">点击选择图标 (默认)</span>
                             <input type="hidden" id="iconUrl" value="">
-                        </div>
+                        </button>
                         <div id="iconPickerPanel" style="display:none; position:absolute; top:100%; left:0; width:100%; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:12px; box-shadow:var(--shadow-lg); z-index:100; margin-top:8px; flex-direction:column; gap:10px;">
                             <div style="display:flex; gap:8px; align-items:center; margin-bottom:4px;">
-                                <input type="text" id="customIconUrlInput" placeholder="输入自定义 JSON 图标库链接..." style="flex:1; font-size:13px;">
+                                <input type="text" id="customIconUrlInput" aria-label="自定义图标库链接" placeholder="输入自定义 JSON 图标库链接..." style="flex:1; font-size:13px;">
                                 <button type="button" onclick="setCustomIconLibrary()" class="btn-submit" style="padding:8px 12px; font-size:13px; white-space:nowrap;">加载</button>
                                 <button type="button" onclick="resetIconLibrary()" class="btn-ghost" style="font-size:13px;">默认库</button>
                             </div>
-                            <input type="text" id="iconSearch" placeholder="搜索图标名称..." style="width:100%; font-size:14px;" onkeyup="filterIcons()">
+                            <input type="text" id="iconSearch" aria-label="搜索图标" placeholder="搜索图标名称..." style="width:100%; font-size:14px;" onkeyup="filterIcons()">
                             <div id="iconGrid" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(44px,1fr)); gap:8px; overflow-y:auto; max-height:240px; padding-right:4px;">
                                 <div style="text-align:center; color:var(--text-sec); grid-column:1/-1; font-size:13px;">加载图标库中...</div>
                             </div>
                         </div>
                     </div>
-                    <div style="display:flex; flex-direction:column; gap:10px; flex:1; min-width:220px;">
+                    <div style="display:flex; flex-direction:column; gap:12px; min-width:0;">
                         <label style="display:flex; align-items:center; gap:8px; font-size:14px; font-weight:500; cursor:pointer;">
                             <input type="checkbox" id="nodeCache" class="ip-checkbox" checked>
                             开启海报及静态资源缓存
@@ -2384,9 +2849,10 @@ function toSvg(s){
                     <div id="rulesList" style="display:flex; flex-direction:column; gap:8px;"></div>
                     <span style="font-size:12px; color:var(--text-sec);">直连=不走反代；代理=走反代。支持子域名自动匹配；与「外部跳转直连」互斥，同一时间只能开启一个。</span>
                 </div>
+                <h3 class="node-drawer-section-title sub-lite">保号与账号</h3>
                 <div class="form-row sub-lite">
-                    <div class="field"><label>模拟 IP（可选，抹除真实 IP 只传此 IP）</label><input type="text" id="nodeFakeIp" placeholder="如 1.2.3.4"></div>
-                    <div class="field"><label>观看下限（天）</label><input type="number" id="watchLimit" placeholder="如 7 / 14 / 21；0 = 不限制" step="0.1" min="0"></div>
+                    <div class="field"><label for="nodeFakeIp">模拟 IP（可选，抹除真实 IP 只传此 IP）</label><input type="text" id="nodeFakeIp" placeholder="如 1.2.3.4"></div>
+                    <div class="field"><label for="watchLimit">观看下限（天）</label><input type="number" id="watchLimit" placeholder="如 7 / 14 / 21；0 = 不限制" step="0.1" min="0"></div>
                 </div>
                 <div class="node-bot-field sub-lite">
                     <label for="nodeTgBotUrl">TG Bot 打卡入口（可选）</label>
@@ -2397,21 +2863,27 @@ function toSvg(s){
                     <span id="nodeBotHint" style="font-size:12px; color:var(--text-sec);">填写后，节点卡片和保号提醒中显示「TG 打卡」按钮，点击打开对应机器人。</span>
                 </div>
                 <div class="form-row sub-lite" id="emosFields" style="display:none;">
-                    <div class="field"><label>EMOS-PROXY-ID（必填）</label><input type="text" id="nodeEmosId" value="eK3QYG29Ms" placeholder="你的用户ID，形如 eABCDEFGHs"></div>
-                    <div class="field"><label>EMOS-PROXY-NAME（必填）</label><input type="text" id="nodeEmosName" value="玛卡巴卡的反代面板" placeholder="你的称号，如 @xx的反代"></div>
+                    <div class="field"><label for="nodeEmosId">EMOS-PROXY-ID（必填）</label><input type="text" id="nodeEmosId" value="eK3QYG29Ms" placeholder="你的用户ID，形如 eABCDEFGHs"></div>
+                    <div class="field"><label for="nodeEmosName">EMOS-PROXY-NAME（必填）</label><input type="text" id="nodeEmosName" value="玛卡巴卡的反代面板" placeholder="你的称号，如 @xx的反代"></div>
                     <label style="display:flex; align-items:center; gap:8px; font-size:14px; font-weight:500; cursor:pointer; flex-basis:100%;" title="开启后，聚合播放器(SenPlayer 等)按 TMDB 编号跨服查询时，会把本节点列为播放源(EMOS 聚合显示)">
                         <input type="checkbox" id="nodeEmosAggregate" class="ip-checkbox"> 开启 EMOS 聚合（让聚合播放器把本节点列为播放源）
                     </label>
                     <div style="flex-basis:100%; font-size:12px; color:var(--text-sec);">EMOS 模式按 emos.dpdns.org/proxy 要求：自动透传真实 IP(X-Forwarded-For) + 携带两枚 EMOS 头；默认已内置你的 EMOS 身份，可直接使用也可修改；目标地址填 EMOS 源站（建议 https://video.emos.best，对外路径 /emby）</div>
                 </div>
                 <div class="form-row sub-lite">
-                    <div class="field"><label>节点账号（可选，一键导入用）</label><input type="text" id="nodeUser" placeholder="如: admin"></div>
-                    <div class="field"><label>节点密码（可选）</label><input type="password" id="nodePass" placeholder="节点密码"></div>
+                    <div class="field"><label for="nodeUser">节点账号（可选，一键导入用）</label><input type="text" id="nodeUser" placeholder="如: admin"></div>
+                    <div class="field"><label for="nodePass">节点密码（可选）</label><input type="password" id="nodePass" placeholder="节点密码"></div>
                 </div>
-                <button type="submit" id="submitBtn" class="btn-submit" style="width:100%; padding:14px;">保存部署</button>
+              </div>
+              <footer class="node-drawer-footer">
+                <div class="node-drawer-feedback"></div>
+                <div class="node-drawer-actions">
+                  <button type="button" class="btn-ghost" onclick="closeNodeModal()">取消</button>
+                  <button type="submit" id="submitBtn" class="btn-submit">保存部署</button>
+                </div>
+              </footer>
             </form>
-        </div>
-    </div>
+    </dialog>
 
     <div id="importModal" style="display:none; position:fixed; inset:0; z-index:11030; background:rgba(0,0,0,.5); backdrop-filter:blur(5px); overflow-y:auto; padding:16px;">
         <div style="max-width:540px; margin:24px auto; background:var(--card); border-radius:18px; padding:22px; box-shadow:0 10px 40px rgba(0,0,0,.2);">
@@ -2482,6 +2954,40 @@ function toSvg(s){
                 </div>
             </div>
             <div id="accountAdminPanel" style="display:flex; flex-direction:column; gap:16px;">
+                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <div style="font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;user-select:none;flex:1 1 210px;min-width:0;" onclick="tgSetSec('runtime')"><span id="setSecArr-runtime" style="font-size:11px;color:var(--text-sec);">▸</span> ${I.gear} 功能检测与 Worker 变量</div>
+                        <span id="runtimeSummaryBadge" onclick="tgSetSec('runtime')" style="font-size:11px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);color:var(--text-sec);white-space:nowrap;cursor:pointer;">检测中…</span>
+                    </div>
+                    <div id="setSec-runtime" style="display:none; margin-top:10px;">
+                        <div style="font-size:12px;color:var(--text-sec);line-height:1.7;margin-bottom:10px;">最少只需在 Cloudflare Worker 变量里配置 <b style="color:var(--text);">ADMIN_TOKEN</b> 和 <b style="color:var(--text);">CF_API_TOKEN</b>（并绑定 DB），基础反代即可使用。其余 CF 参数可在下面填写并保存到 D1；<b style="color:var(--text);">Worker 环境变量已设置时对应输入框灰色只读</b>，面板配置不会覆盖环境变量。</div>
+                        <div id="runtimeEnvChips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
+                        <div style="font-size:13px;font-weight:600;margin:10px 0 8px;">CF 功能参数 <span style="font-weight:400;color:var(--text-sec);font-size:12px;">（环境变量优先，未设置时读取面板配置）</span></div>
+                        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;">
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_ZONE_ID <span id="rtSource-cfZoneId" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfZoneId" placeholder="32 位十六进制 Zone ID" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_DOMAIN <span id="rtSource-cfDomain" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfDomain" placeholder="emby.example.com" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_ACCOUNT_ID <span id="rtSource-cfAccountId" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfAccountId" placeholder="32 位十六进制 Account ID" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                            <label style="display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--text-sec);">CF_WORKER_NAME <span id="rtSource-cfWorkerName" style="font-size:11px;color:var(--text-faint);"></span>
+                                <input type="text" id="rt-cfWorkerName" placeholder="Worker 项目名" autocomplete="off" style="width:100%;box-sizing:border-box;">
+                            </label>
+                        </div>
+                        <div id="rtLockedHint" style="display:none;font-size:12px;color:var(--text-sec);margin-top:8px;line-height:1.6;">灰色只读项由 Cloudflare Worker 环境变量提供；如需修改请到 Cloudflare 后台 Variables 修改，面板里保留的旧值不生效。</div>
+                        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;">
+                            <button class="btn-submit" id="rtSaveBtn" onclick="saveRuntimeConfig()">保存面板配置</button>
+                            <button class="btn-ghost" id="rtDiscoverBtn" onclick="discoverRuntimeConfig()">自动发现 CF 信息</button>
+                            <button class="btn-ghost" id="rtDetectBtn" onclick="runCapabilityCheck(true)">重新检测</button>
+                        </div>
+                        <div id="runtimeDiscoverNotes" style="display:none;font-size:12px;color:var(--text-sec);line-height:1.7;margin-top:8px;padding:8px 10px;border:1px dashed var(--border);border-radius:10px;"></div>
+                        <div style="font-size:13px;font-weight:600;margin:14px 0 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">功能与变量检测 <span id="runtimeCheckedAt" style="font-weight:400;color:var(--text-sec);font-size:11px;"></span></div>
+                        <div id="capabilityResultList" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--text-sec);">正在检测…</div>
+                    </div>
+                </div>
                 <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
                     <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('notice')"><span id="setSecArr-notice" style="font-size:11px; color:var(--text-sec);">▸</span>  公告</div>
                     <div id="setSec-notice" style="display:none; margin-top:10px;">
@@ -2649,7 +3155,39 @@ function toSvg(s){
                         </div>
                     </div>
                 </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
+<div style="background:rgba(120,120,120,0.05); border:1px solid var(--border); border-radius:10px; padding:14px;">
+                            <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('embyusers'); loadEmbyUsers();"><span id="setSecArr-embyusers" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.users} Emby 子用户（独立）</div>
+                            <div id="setSec-embyusers" style="display:none; margin-top:10px;">
+                            <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">和上面的面板用户<b style="color:var(--primary);">完全分开</b>：这里只用于 Emby 播放器登录，独立登录名和密码，不占用面板用户，也不影响面板账号。每个子用户<b style="color:var(--primary);">可绑定一个或多个节点</b>，只在这些节点生效；未勾选的节点登录会被拒绝。</div>
+                            <div id="embyUserList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"><span style="color:var(--text-sec);font-size:12px;">点击标题展开加载…</span></div>
+                            <div style="font-size:13px; font-weight:600; margin-bottom:8px;">新建 Emby 子用户</div>
+                            <div id="embyNodePicker" style="position:relative; margin-bottom:8px;">
+                                <div id="embyNodeTrigger" onclick="toggleEmbyNodePicker(event)" style="min-height:42px; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); cursor:pointer; display:flex; align-items:center; gap:8px;">
+                                    <div id="embyNodeChips" style="display:flex; flex-wrap:wrap; gap:4px; flex:1; min-width:0;"><span style="color:var(--text-sec);font-size:13px;">请选择所属节点（可多选）</span></div>
+                                    <span style="color:var(--text-sec);font-size:12px;flex:none;">▾</span>
+                                </div>
+                                <div id="embyNodePanel" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 6px); z-index:30; background:var(--card,#fff); border:1px solid var(--border); border-radius:10px; box-shadow:0 14px 36px rgba(0,0,0,.18); padding:8px;">
+                                    <input id="embyNodeSearch" type="text" placeholder="搜索节点备注或后缀..." oninput="renderEmbyNodeOptions()" style="width:100%; box-sizing:border-box; padding:9px 11px; border:1px solid var(--border); border-radius:7px; background:var(--bg); color:var(--text); font-size:13px;">
+                                    <div id="embyNodeOptions" style="max-height:220px; overflow-y:auto; margin-top:6px;"></div>
+                                    <div style="display:flex; gap:6px; margin-top:6px;">
+                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="selectAllEmbyNodes()">全选</button>
+                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="clearEmbyNodes()">清空</button>
+                                        <button type="button" class="btn-submit" style="flex:1.2; font-size:12px; padding:7px 8px;" onclick="closeEmbyNodePicker()">完成</button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                                <input type="text" id="newEmbyName" placeholder="备注名（可选，如 朋友A）" style="flex:1; min-width:130px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                                <input type="text" id="newEmbyUsername" placeholder="Emby 登录名（3-24位小写字母/数字/-/_）" style="flex:1.5; min-width:200px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                                <input type="text" id="newEmbyPass" placeholder="Emby 密码（6位以上）" style="flex:1.4; min-width:170px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                                <button type="button" class="btn-ghost" onclick="document.getElementById('newEmbyPass').value = genUserPw()" style="white-space:nowrap;">随机生成</button>
+                            </div>
+                            <button class="btn-submit" onclick="createEmbyUser()" style="width:100%;">+ 创建 Emby 子用户</button>
+                            </div>
+                        </div>
+                                        <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
                     <div style="font-size:14px; font-weight:600; margin-bottom:10px;">${I.rocket} 版本</div>
                     <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
                         <span style="font-size:13px;">当前版本：</span>
@@ -2774,7 +3312,23 @@ function toSvg(s){
 
     <script>
         const modeNames = { 'off': '保守', 'realip_only': '严格', 'dual': '兼容', 'strict': '强力', 'emos': 'EMOS' };
-        ${getWatchState.toString()}
+        // 客户端独立实现：不能注入 getWatchState.toString()，否则混淆后会引用仅存在于 Worker 的字符串表。
+        function getWatchState(route, now = Date.now()) {
+            const limit = Number(route.watch_limit);
+            const enabled = Number.isFinite(limit) && limit > 0;
+            const state = { enabled, limit: enabled ? limit : 0, status: enabled ? 'unknown' : 'disabled', hasRecord: !!route.last_play, elapsedDays: null, remainingDays: null, percent: 0, dueAt: null };
+            const raw = String(route.last_play || '').trim().replace(' ', 'T');
+            if (!raw) return state;
+            const playedAt = Date.parse(/(?:Z|[+-]\\d{2}:?\\d{2})$/i.test(raw) ? raw : raw + '+08:00');
+            if (!Number.isFinite(playedAt) || !Number.isFinite(now) || playedAt > now) return state;
+            state.elapsedDays = (now - playedAt) / 86400000;
+            if (!enabled) return state;
+            state.remainingDays = limit - state.elapsedDays;
+            state.dueAt = playedAt + limit * 86400000;
+            state.percent = Math.min(100, Math.max(0, state.elapsedDays / limit * 100));
+            state.status = state.remainingDays <= 0 ? 'overdue' : (state.elapsedDays >= 1 && state.remainingDays <= 3 ? 'warning' : 'safe');
+            return state;
+        }
         // 客户端校验必须独立：服务端函数混淆后会引用仅存在于 Worker 的字符串表。
         function normalizeNodeBotUrl(value) {
             const raw = String(value == null ? '' : value).trim();
@@ -3816,29 +4370,9 @@ function toSvg(s){
             document.documentElement.classList.toggle('dark', isDark);
             document.getElementById('themeToggle').innerHTML = isDark ? I.sun : I.moon;
             localStorage.setItem('emby_proxy_dark', isDark ? '1' : '0');
-            if (typeof tgSyncTheme === 'function') tgSyncTheme(isDark);
             if(trendChartInstance) { updateChartColors(); trendChartInstance.update(); locationChartInstance.update(); }
         }
         if (localStorage.getItem('emby_proxy_dark') === '1') { document.body.classList.add('dark'); document.documentElement.classList.add('dark'); document.getElementById('themeToggle').innerHTML = I.sun; }
-
-        function applyUiTheme(theme, notify) {
-            const next = theme === 'apple' ? 'apple' : 'nebula';
-            document.documentElement.setAttribute('data-panel-theme', next);
-            localStorage.setItem('emby_proxy_theme', next);
-            const btn = document.getElementById('uiThemeToggle');
-            if (btn) {
-                btn.title = next === 'apple' ? '当前：Apple 主题，点击切换' : '当前：星云主题，点击切换';
-                btn.setAttribute('aria-label', btn.title);
-                btn.setAttribute('aria-pressed', next === 'apple' ? 'true' : 'false');
-            }
-            if (typeof tgSyncTheme === 'function') tgSyncTheme(document.body.classList.contains('dark'));
-            if (notify) showToast(next === 'apple' ? '已切换到 Apple 主题' : '已切换到星云主题');
-        }
-        function toggleUiTheme() {
-            const current = document.documentElement.getAttribute('data-panel-theme');
-            applyUiTheme(current === 'apple' ? 'nebula' : 'apple', true);
-        }
-        applyUiTheme(document.documentElement.getAttribute('data-panel-theme'), false);
 
         function showToast(msg) {
             const t = document.getElementById('toast');
@@ -3998,14 +4532,15 @@ function toSvg(s){
             }
             container.querySelectorAll('.target-input').forEach((inp, idx) => {
                 inp.placeholder = idx === 0 ? "主线路地址 (如: http://1.1.1.1:8096)" : \`备用线路 \${idx} (选填，主源挂掉时触发)\`;
+                inp.setAttribute('aria-label', idx === 0 ? '主线路地址' : '备用线路 ' + idx);
             });
         }
 
         function resetTargetInputs() {
             const container = document.getElementById('targetInputs');
             container.innerHTML = \`
-                <input type="url" class="target-input" placeholder="主线路地址 (如: http://1.1.1.1:8096)" style="padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background:var(--card); width: 100%;" required oninput="handleTargetInputs()">
-                <input type="url" class="target-input" placeholder="备用线路 1 (选填)" style="padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background:var(--card); width: 100%;" oninput="handleTargetInputs()">
+                <input type="url" class="target-input" aria-label="主线路地址" placeholder="主线路地址 (如: http://1.1.1.1:8096)" style="padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background:var(--card); width: 100%;" required oninput="handleTargetInputs()">
+                <input type="url" class="target-input" aria-label="备用线路 1" placeholder="备用线路 1 (选填)" style="padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; background:var(--card); width: 100%;" oninput="handleTargetInputs()">
             \`;
         }
 
@@ -4027,19 +4562,31 @@ function toSvg(s){
             }
         }
 
-        function copyTxt(txt) { navigator.clipboard.writeText(txt).then(() => showToast(' 复制成功！')); }
+        async function copyTxt(txt) {
+            try { await navigator.clipboard.writeText(txt); showToast(' 复制成功！'); }
+            catch { showToast('复制失败，请允许剪贴板权限后重试，或展开链接手动复制'); }
+        }
 
         async function pingTarget(idx, targetUrl) {
             const pingEl = document.getElementById('ping-' + idx);
+            if (!pingEl) return;
             pingEl.textContent = '测速中...'; pingEl.style.color = 'var(--text-sec)';
+            const ctrl = window.AbortController ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 8000) : null;
             try {
-                const res = await fetch('/api/ping-node?url=' + encodeURIComponent(targetUrl));
+                const res = await fetch('/api/ping-node?url=' + encodeURIComponent(targetUrl), ctrl ? { signal: ctrl.signal } : undefined);
                 const data = await res.json();
-                if(data.ms >= 0) {
-                    pingEl.textContent = data.ms + ' ms';
-                    pingEl.style.color = data.ms < 200 ? '#34c759' : (data.ms < 500 ? 'var(--primary)' : '#ff9500');
+                const ms = Number(data && (data.ms != null ? data.ms : data.latency));
+                if (data && (data.success || data.ms >= 0) && ms >= 0) {
+                    pingEl.textContent = ms + ' ms';
+                    pingEl.style.color = ms < 200 ? '#34c759' : (ms < 500 ? 'var(--primary)' : '#ff9500');
                 } else { pingEl.textContent = '断连/超时'; pingEl.style.color = '#ff3b30'; }
-            } catch(e) { pingEl.textContent = '测速异常'; pingEl.style.color = '#ff3b30'; }
+            } catch(e) {
+                pingEl.textContent = e && e.name === 'AbortError' ? '超时' : '测速异常';
+                pingEl.style.color = '#ff3b30';
+            } finally {
+                if (timer) clearTimeout(timer);
+            }
         }
 
         function pingAllNodes() {
@@ -4090,17 +4637,24 @@ function toSvg(s){
                 }
             } finally { bwLoading = false; }
         }
-        async function load() {
-            const routesFetch = fetch('/api/routes');   // 与下面的设置读取并行发出,不再排在它们后面
-            try {
+        let nodeSaveFlow = null;
+        let nodeListRevision = 0;
+        async function load(preloaded) {
+            if (!preloaded && nodeSaveFlow && nodeSaveFlow.pending) return;
+            const revision = ++nodeListRevision;
+            const restoreSaveFocus = !!(nodeSaveFlow && nodeSaveFlow.card && nodeSaveFlow.card.contains(document.activeElement));
+            const routesFetch = preloaded ? Promise.resolve({ ok: true, json: async () => preloaded }) : fetch('/api/routes');
+            if (!preloaded) try {
                 await Promise.all([loadPtState(), loadIpGuard()]);
             } catch (e) {}
-            if (window.ROLE && window.ROLE !== 'sub') { loadNodeReqs().catch(() => {}); }
+            if (!preloaded && window.ROLE && window.ROLE !== 'sub') { loadNodeReqs().catch(() => {}); }
             try {
                 const res = await routesFetch;
                 if (!res.ok) throw new Error('请求失败，请检查环境配置');
                 let data = await res.json();
+                if (revision !== nodeListRevision) return;
                 if (data.error) throw new Error(data.error);
+                if (!Array.isArray(data)) throw new Error('节点列表格式不正确');
                 if (Array.isArray(data) && window.ROLE !== 'user') data = data.filter(r => !r.owner);
 
                 //  新增：把节点流量数据存进全局内存，供大屏瞬间读取！
@@ -4233,7 +4787,7 @@ function toSvg(s){
                 container.innerHTML = htmlParts.join('');
                 if (window.ROLE === 'sub' || window.ROLE === 'subadmin') container.querySelectorAll('.admin-only').forEach(el => el.style.display = 'none');
                 // 自动测速:6 路并发的队列(原先每个节点错开 500ms,110 个节点最后一个要等近一分钟才开始测)
-                (function () { const q = proxyNodesForPing.filter(n => n.url); function next() { const n = q.shift(); if (!n) return; Promise.resolve(pingTarget(n.idx, n.url)).then(next, next); } for (let i = 0; i < 6; i++) next(); })();
+                if (!nodeSaveFlow || !nodeSaveFlow.pending || nodeSaveFlow.saved) (function () { const q = proxyNodesForPing.filter(n => n.url); function next() { const n = q.shift(); if (!n) return; Promise.resolve(pingTarget(n.idx, n.url)).then(next, next); } for (let i = 0; i < 6; i++) next(); })();
                 if (data.some(r => r.todayBandwidth === '统计中…')) loadBandwidth();
 
                 filterNodesList();
@@ -4256,8 +4810,10 @@ function toSvg(s){
                         } catch(e) { showToast(' 排序保存失败'); }
                     }
                 });
+                syncNodeSaveCard(restoreSaveFocus);
 
             } catch (err) {
+                if (revision !== nodeListRevision) return;
                 document.getElementById('list-grid').innerHTML = \`<div style="text-align:center; color:#ff3b30; font-weight:600; grid-column: 1 / -1; padding: 20px;">${I.warn} 读取失败: \${err.message}</div>\`;
             }
         }
@@ -4266,9 +4822,10 @@ function toSvg(s){
             const modeEl = document.getElementById('mode');
             const emosEl = document.getElementById('emosFields');
             if (!modeEl || !emosEl) return;
-            emosEl.style.display = (modeEl.value === 'emos') ? 'flex' : 'none';
+            emosEl.style.display = (modeEl.value === 'emos') ? '' : 'none';
         }
         function editNode(prefix, targetStr, mode, remark, icon, cacheImg, customIp, watchLimit, nodeUser, nodePass, redirectDirect, redirectRulesRaw, emosId, emosName, emosAggregate, strmOpt, forceDirect) {
+            if (nodeSaveFlow && nodeSaveFlow.pending) return showToast('节点正在保存，请稍候');
             document.getElementById('oldPrefix').value = prefix;
             document.getElementById('remark').value = remark;
             document.getElementById('prefix').value = prefix;
@@ -4323,7 +4880,7 @@ function toSvg(s){
 
             handleTargetInputs();
             document.getElementById('nodeModalTitle').textContent='编辑节点';
-            document.getElementById('nodeModal').style.display='block';
+            openNodeDrawer();
         }
         // ============ 302/307 域名规则（动态条目） ============
         function parseRedirectRulesLocal(text) {
@@ -4532,6 +5089,7 @@ function toSvg(s){
         })();
 
         function openNodeModal() {
+            if (nodeSaveFlow && nodeSaveFlow.pending) return showToast('节点正在保存，请稍候');
             const f = document.getElementById('addForm');
             f.reset();
             updateNodeBotPreview();
@@ -4546,10 +5104,55 @@ function toSvg(s){
             toggleEmosFields();
             document.getElementById('submitBtn').textContent='保存部署';
             document.getElementById('nodeModalTitle').textContent='添加节点';
-            document.getElementById('nodeModal').style.display='block';
+            openNodeDrawer();
+        }
+        function openNodeDrawer() {
+            const drawer = document.getElementById('nodeModal');
+            const toast = document.getElementById('toast');
+            toast.classList.remove('show');
+            drawer.querySelector('.node-drawer-feedback').append(toast);
+            document.getElementById('iconPickerPanel').style.display = 'none';
+            drawer.showModal();
+            drawer.querySelector('.node-drawer-scroll').scrollTop = 0;
+            resizeNodeDrawer();
         }
         function closeNodeModal() {
-            document.getElementById('nodeModal').style.display='none';
+            document.getElementById('nodeModal').close();
+        }
+        function resizeNodeDrawer() {
+            const drawer = document.getElementById('nodeModal'), viewport = window.visualViewport;
+            if (!drawer.open) return;
+            const mobile = matchMedia('(max-width:640px),(max-width:900px) and (pointer:coarse)').matches && viewport && viewport.scale === 1;
+            drawer.style.setProperty('--drawer-height', mobile ? viewport.height + 'px' : '100dvh');
+            drawer.style.setProperty('--drawer-top', mobile ? viewport.offsetTop + 'px' : '0px');
+        }
+        {
+            const drawer = document.getElementById('nodeModal'), toast = document.getElementById('toast');
+            toast.setAttribute('role', 'status'); toast.setAttribute('aria-live', 'polite');
+            drawer.addEventListener('close', () => { if (!drawer.open) document.body.prepend(toast); });
+            drawer.addEventListener('cancel', event => {
+                const picker = document.getElementById('iconPickerPanel');
+                if (picker.style.display !== 'none') {
+                    event.preventDefault(); picker.style.display = 'none'; document.getElementById('iconSelectBtn').focus();
+                }
+            });
+            drawer.addEventListener('keydown', event => {
+                if (event.key !== 'Tab') return;
+                const controls = [...drawer.querySelectorAll('button,input:not([type=hidden]),select,textarea,a[href],[tabindex]')]
+                    .filter(el => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+                const edge = event.shiftKey ? controls[0] : controls.at(-1);
+                if (document.activeElement === edge) { event.preventDefault(); (event.shiftKey ? controls.at(-1) : controls[0]).focus(); }
+            });
+            const outside = event => {
+                const box = drawer.getBoundingClientRect();
+                return event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
+            };
+            let pressedOutside = false;
+            drawer.addEventListener('pointerdown', event => { pressedOutside = outside(event); });
+            drawer.addEventListener('click', event => { if (pressedOutside && outside(event)) closeNodeModal(); });
+            window.addEventListener('resize', resizeNodeDrawer);
+            window.visualViewport?.addEventListener('resize', resizeNodeDrawer);
+            window.visualViewport?.addEventListener('scroll', resizeNodeDrawer);
         }
 
         function openImportModal(prefix) {
@@ -4726,6 +5329,8 @@ function toSvg(s){
                 loadNoticeEditor();
                 loadAdminLogs();
                 loadLogo();
+                loadRuntimeConfigState();
+                runCapabilityCheck(false);
             }
         }
         function closeAccountModal() {
@@ -5076,6 +5681,191 @@ function toSvg(s){
             clearTimeout(auditReqTimer);
             auditReqTimer = setTimeout(loadAuditReqs, 400);
         }
+        // ============ 极简部署：CF 参数面板配置 + 功能/变量检测 ============
+        let runtimeConfigState = { fields: {}, envReady: {} };
+        function runtimeChip(label, ok, text) {
+            var color = ok ? '#34c759' : '#ff9f0a';
+            return '<span style="font-size:11px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);color:var(--text-sec);">' + escHtml(label) + ': <b style="color:' + color + ';">' + escHtml(text) + '</b></span>';
+        }
+        async function loadRuntimeConfigState() {
+            try {
+                const res = await fetch('/api/runtime-config');
+                const d = await res.json();
+                if (!d.success) {
+                    const list = document.getElementById('capabilityResultList');
+                    if (list) list.innerHTML = '<div style="padding:10px;color:#ff3b30;">读取配置失败：' + escHtml(d.error || '未知错误') + '</div>';
+                    return;
+                }
+                runtimeConfigState = { fields: d.fields || {}, envReady: d.envReady || {} };
+                const ready = runtimeConfigState.envReady;
+                const chipBox = document.getElementById('runtimeEnvChips');
+                if (chipBox) {
+                    chipBox.innerHTML = runtimeChip('DB 绑定', !!ready.db, ready.db ? '已绑定' : '未绑定') +
+                        runtimeChip('ADMIN_TOKEN', !!ready.adminToken, ready.adminToken ? '已设置' : '未设置') +
+                        runtimeChip('CF_API_TOKEN', !!ready.cfApiToken, ready.cfApiToken ? '已设置' : '未设置');
+                }
+                let anyLocked = false;
+                ['cfZoneId', 'cfDomain', 'cfAccountId', 'cfWorkerName'].forEach(function(key) {
+                    const f = (runtimeConfigState.fields || {})[key] || { value: '', source: 'default', locked: false, envKey: key };
+                    const el = document.getElementById('rt-' + key);
+                    if (el) {
+                        el.value = f.value || '';
+                        el.disabled = !!f.locked;
+                        el.title = f.locked ? ('来自 Worker 环境变量 ' + (f.envKey || '') + '，面板只读') : '';
+                        el.style.background = f.locked ? 'var(--bg)' : '';
+                        el.style.color = f.locked ? 'var(--text-sec)' : '';
+                        el.style.opacity = f.locked ? '0.7' : '';
+                        el.style.cursor = f.locked ? 'not-allowed' : '';
+                        if (f.locked) anyLocked = true;
+                    }
+                    const src = document.getElementById('rtSource-' + key);
+                    if (src) {
+                        src.textContent = f.locked ? '来源：Worker 环境变量（只读）' : (f.source === 'panel' ? '来源：面板配置' : '来源：未配置（可在面板填写）');
+                        src.style.color = f.locked ? '#ff9f0a' : (f.source === 'panel' ? 'var(--primary)' : 'var(--text-faint)');
+                    }
+                });
+                const hint = document.getElementById('rtLockedHint');
+                if (hint) hint.style.display = anyLocked ? 'block' : 'none';
+            } catch (e) {
+                const list = document.getElementById('capabilityResultList');
+                if (list) list.innerHTML = '<div style="padding:10px;color:#ff3b30;">读取配置失败：' + escHtml(e.message || '网络异常') + '</div>';
+            }
+        }
+        async function saveRuntimeConfig() {
+            const btn = document.getElementById('rtSaveBtn');
+            if (btn && btn.disabled) return;
+            const payload = {};
+            ['cfZoneId', 'cfDomain', 'cfAccountId', 'cfWorkerName'].forEach(function(key) {
+                const el = document.getElementById('rt-' + key);
+                if (el && !el.disabled) payload[key] = el.value.trim();
+            });
+            if (!Object.keys(payload).length) { showToast('没有可在面板修改的字段（均被 Worker 环境变量锁定）'); return; }
+            if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+            try {
+                const res = await fetch('/api/runtime-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                const d = await res.json();
+                if (d.success) {
+                    showToast('面板配置已保存');
+                    await loadRuntimeConfigState();
+                    await runCapabilityCheck(false);
+                } else alert('保存失败：' + (d.error || ''));
+            } catch (e) {
+                alert('保存失败：' + e.message);
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '保存面板配置'; }
+            }
+        }
+        async function discoverRuntimeConfig() {
+            const btn = document.getElementById('rtDiscoverBtn');
+            const noteBox = document.getElementById('runtimeDiscoverNotes');
+            if (btn && btn.disabled) return;
+            if (btn) { btn.disabled = true; btn.textContent = '发现中…'; }
+            if (noteBox) { noteBox.style.display = 'block'; noteBox.textContent = '正在以只读方式读取 Cloudflare 账号/域名信息…'; }
+            try {
+                const res = await fetch('/api/runtime-config/discover', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const d = await res.json();
+                if (!d.success) {
+                    if (noteBox) noteBox.textContent = d.error || '自动发现失败';
+                    else showToast(d.error || '自动发现失败');
+                    return;
+                }
+                const disc = d.discovered || {};
+                let filled = 0;
+                ['cfZoneId', 'cfDomain', 'cfAccountId', 'cfWorkerName'].forEach(function(key) {
+                    const v = disc[key];
+                    if (!v) return;
+                    const el = document.getElementById('rt-' + key);
+                    if (el && !el.disabled) { el.value = v; filled++; }
+                });
+                const notes = (d.notes && d.notes.length) ? d.notes.slice() : [];
+                if (filled) notes.push('已填入 ' + filled + ' 项；请确认后点「保存面板配置」。');
+                else notes.push('没有可自动填入的可编辑字段，请手动填写。');
+                if (noteBox) noteBox.textContent = notes.join(' ');
+                showToast(filled ? ('已填入 ' + filled + ' 项，请确认后保存') : '没有可填入项');
+            } catch (e) {
+                if (noteBox) noteBox.textContent = '自动发现失败：' + (e.message || '网络异常');
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '自动发现 CF 信息'; }
+            }
+        }
+        async function runCapabilityCheck(manual) {
+            const list = document.getElementById('capabilityResultList');
+            if (!list) return;
+            const btn = document.getElementById('rtDetectBtn');
+            const badge = document.getElementById('runtimeSummaryBadge');
+            if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
+            if (badge) { badge.textContent = '检测中…'; badge.style.color = 'var(--text-sec)'; }
+            list.innerHTML = '<div style="padding:10px;border:1px dashed var(--border);border-radius:10px;">正在只读检测环境变量与 CF 权限，不会修改配置或发送通知…</div>';
+            try {
+                const res = await fetch('/api/runtime-config/detect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                const d = await res.json();
+                if (!d.success) throw new Error(d.error || '检测失败');
+                const features = d.features || [];
+                const okCount = features.filter(function(f) { return f.status === 'ok'; }).length;
+                const pendingCount = features.filter(function(f) { return f.status === 'pending'; }).length;
+                const badCount = features.filter(function(f) { return f.status !== 'ok' && f.status !== 'pending'; }).length;
+                if (badge) {
+                    badge.textContent = badCount ? (badCount + ' 项待处理') : (pendingCount ? ('可用 ' + okCount + ' 项') : ('全部可用 · ' + okCount + ' 项'));
+                    badge.style.color = badCount ? '#ff9f0a' : '#34c759';
+                }
+                const timeEl = document.getElementById('runtimeCheckedAt');
+                if (timeEl) timeEl.textContent = d.checkedAt ? ('上次检测：' + String(d.checkedAt).replace('T', ' ').slice(0, 19)) : '';
+                if (!features.length) { list.innerHTML = '<div style="padding:10px;">暂无检测结果</div>'; return; }
+                list.innerHTML = features.map(function(f) {
+                    const color = f.status === 'ok' ? '#34c759' : (f.status === 'pending' ? '#ff9f0a' : (f.status === 'permission' || f.status === 'error' ? '#ff3b30' : '#8e8e93'));
+                    const bg = f.status === 'ok' ? 'rgba(52,199,89,.08)' : (f.status === 'pending' ? 'rgba(255,159,10,.08)' : (f.status === 'permission' || f.status === 'error' ? 'rgba(255,59,48,.07)' : 'rgba(120,120,120,.05)'));
+                    let fixBtn = '';
+                    if (f.fix && f.fix.type === 'runtime') {
+                        fixBtn = '<button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="capabilityGo(&quot;runtime&quot;,&quot;' + escHtml(f.fix.field || '') + '&quot;)">' + escHtml(f.fix.label || '去设置') + '</button>';
+                    } else if (f.fix && f.fix.type === 'notify') {
+                        fixBtn = '<button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="capabilityGo(&quot;notify&quot;,&quot;' + escHtml(f.fix.field || '') + '&quot;)">' + escHtml(f.fix.label || '去通知设置') + '</button>';
+                    } else if (f.fix && f.fix.type === 'tggroup') {
+                        fixBtn = '<button class="btn-ghost" style="padding:5px 10px;font-size:12px;" onclick="capabilityGo(&quot;tggroup&quot;,&quot;' + escHtml(f.fix.field || '') + '&quot;)">' + escHtml(f.fix.label || '去日报设置') + '</button>';
+                    } else if (f.fix && f.fix.type === 'worker') {
+                        fixBtn = '';
+                    }
+                    const workerHint = (f.fix && f.fix.type === 'worker') ? '<div style="font-size:11px;color:var(--text-faint);margin-top:4px;">需在 Worker 变量设置 ' + escHtml(f.fix.envKey || '') + '</div>' : '';
+                    const needs = (f.needs && f.needs.length) ? '<div style="font-size:11px;color:var(--text-faint);margin-top:4px;line-height:1.6;">需要：' + escHtml(f.needs.join('、')) + '</div>' : '';
+                    const missing = (f.missing && f.missing.length) ? '<div style="font-size:11px;color:#ff9f0a;margin-top:3px;">缺少：' + escHtml(f.missing.join('、')) + '</div>' : '';
+                    return '<div style="background:' + bg + ';border:1px solid var(--border);border-radius:12px;padding:10px 12px;">' +
+                        '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">' +
+                            '<span style="width:8px;height:8px;border-radius:999px;background:' + color + ';flex:none;"></span>' +
+                            '<span style="font-weight:600;color:var(--text);font-size:13px;">' + escHtml(f.name) + '</span>' +
+                            '<span style="font-size:11px;padding:2px 7px;border-radius:999px;border:1px solid ' + color + ';color:' + color + ';">' + escHtml(f.statusLabel || '') + '</span>' +
+                            '<span style="margin-left:auto;">' + fixBtn + '</span>' +
+                        '</div>' +
+                        '<div style="color:var(--text-sec);font-size:12px;line-height:1.6;margin-top:5px;word-break:break-word;">' + escHtml(f.summary || '') + '</div>' + workerHint + needs + missing + '</div>';
+                }).join('');
+            } catch (e) {
+                if (badge) { badge.textContent = '检测失败'; badge.style.color = '#ff3b30'; }
+                list.innerHTML = '<div style="padding:10px;color:#ff3b30;">检测失败：' + escHtml(e.message || '未知错误') + '</div>';
+            } finally {
+                if (btn) { btn.disabled = false; btn.textContent = '重新检测'; }
+            }
+        }
+        function capabilityGo(type, field) {
+            function openSection(id) {
+                const box = document.getElementById('setSec-' + id);
+                if (box && box.style.display === 'none') tgSetSec(id);
+            }
+            function focusEl(id) {
+                const el = document.getElementById(id);
+                if (!el) return;
+                try { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) {}
+                try { if (!el.disabled) el.focus(); } catch (e) {}
+            }
+            if (type === 'runtime') {
+                openSection('runtime');
+                focusEl('rt-' + (field || 'cfZoneId'));
+            } else if (type === 'notify') {
+                openSection('notify');
+                const map = { barkKey: 'barkKey', tgToken: 'tgToken', tgChatId: 'tgChatId', serverChanKey: 'serverChanKey', dingTalkWebhook: 'dingTalkWebhook' };
+                focusEl(map[field] || 'tgToken');
+            } else if (type === 'tggroup') {
+                openSection('tggroup');
+                focusEl('tgGroupBotToken');
+            }
+        }
         // 账户设置内区块收起/展开(申请记录/保号通知/修改密码/子管理员,默认收起防误触)
         function tgSetSec(id) {
             const b = document.getElementById('setSec-' + id);
@@ -5208,6 +5998,165 @@ function toSvg(s){
             const data = await res.json();
             if (data.success) { showToast('已删除'); loadSubscribers(); }
             else alert(data.error || '删除失败');
+        }
+
+async function embyUserApi(body) {
+            const r = await fetch('/api/emby-users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+            return await r.json();
+        }
+        function embyNodeMap() {
+            const m = {};
+            (window._embyRoutes || []).forEach(function (r) { m[String(r.prefix)] = r; });
+            return m;
+        }
+        function embyNodeText(p, m) {
+            const r = m[String(p)];
+            return r ? ((r.remark || r.prefix) + '  /' + p + (r.owner ? ' · 私有' : ' · 公共')) : (p + '（节点已删除）');
+        }
+        function renderEmbyNodeChips() {
+            const box = document.getElementById('embyNodeChips'); if (!box) return;
+            const arr = window._embySelectedNodes || [];
+            if (!arr.length) { box.innerHTML = '<span style="color:var(--text-sec);font-size:13px;">请选择所属节点（可多选）</span>'; return; }
+            const m = embyNodeMap();
+            const shown = arr.slice(0, 3);
+            box.innerHTML = shown.map(function (p, i) {
+                return '<span style="display:inline-flex;align-items:center;gap:4px;max-width:100%;padding:3px 7px;border:1px solid var(--border);border-radius:6px;background:var(--card,#fff);font-size:11px;color:var(--text);">'
+                    + escHtml((m[p] && (m[p].remark || m[p].prefix)) || p)
+                    + ' <span style="color:var(--text-sec);">/' + escHtml(p) + '</span>'
+                    + '<span class="emby-node-x" data-i="' + i + '" style="cursor:pointer;color:var(--text-sec);font-size:14px;line-height:1;padding:0 1px;">×</span></span>';
+            }).join('') + (arr.length > 3 ? '<span style="display:inline-flex;align-items:center;padding:3px 7px;border:1px dashed var(--border-strong);border-radius:6px;color:var(--text-sec);font-size:11px;">+' + (arr.length - 3) + ' 个节点</span>' : '');
+            box.querySelectorAll('.emby-node-x').forEach(function (x) {
+                x.onclick = function (ev) {
+                    ev.stopPropagation();
+                    const i = parseInt(this.getAttribute('data-i'), 10);
+                    if (i >= 0) { window._embySelectedNodes.splice(i, 1); renderEmbyNodeChips(); renderEmbyNodeOptions(); }
+                };
+            });
+        }
+        function filteredEmbyRoutes() {
+            const q = String((document.getElementById('embyNodeSearch') || {}).value || '').trim().toLowerCase();
+            return (window._embyRoutes || []).filter(function (r) {
+                if (!q) return true;
+                return String(r.remark || '').toLowerCase().indexOf(q) >= 0 || String(r.prefix || '').toLowerCase().indexOf(q) >= 0;
+            });
+        }
+        function renderEmbyNodeOptions() {
+            const box = document.getElementById('embyNodeOptions'); if (!box) return;
+            const arr = window._embySelectedNodes || [];
+            const rs = filteredEmbyRoutes();
+            if (!rs.length) { box.innerHTML = '<div style="padding:10px 8px;color:var(--text-sec);font-size:12px;">没有匹配的节点</div>'; return; }
+            box.innerHTML = rs.map(function (r) {
+                const p = String(r.prefix || '');
+                const on = arr.indexOf(p) >= 0;
+                return '<div class="emby-node-opt" data-prefix="' + escHtml(p) + '" style="display:flex;align-items:center;gap:8px;padding:8px 7px;border-radius:7px;cursor:pointer;background:' + (on ? 'var(--primary-soft)' : 'transparent') + ';">'
+                    + '<span style="width:18px;height:18px;flex:none;border:1px solid ' + (on ? 'var(--primary)' : 'var(--border-strong)') + ';border-radius:5px;display:grid;place-items:center;color:var(--primary);font-size:12px;font-weight:700;">' + (on ? '✓' : '') + '</span>'
+                    + '<div style="min-width:0;line-height:1.35;"><b style="font-size:13px;">' + escHtml(r.remark || p) + '</b><span style="display:block;color:var(--text-sec);font-size:11px;">/' + escHtml(p) + (r.owner ? ' · 私有' : ' · 公共') + '</span></div></div>';
+            }).join('');
+            box.querySelectorAll('.emby-node-opt').forEach(function (el) {
+                el.onclick = function (ev) { ev.stopPropagation(); toggleEmbyNode(this.getAttribute('data-prefix')); };
+            });
+        }
+        function toggleEmbyNode(p) {
+            p = String(p || ''); if (!p) return;
+            const arr = window._embySelectedNodes || [];
+            const i = arr.indexOf(p);
+            if (i >= 0) arr.splice(i, 1); else arr.push(p);
+            window._embySelectedNodes = arr;
+            renderEmbyNodeChips(); renderEmbyNodeOptions();
+        }
+        function toggleEmbyNodePicker(ev) {
+            if (ev) ev.stopPropagation();
+            const panel = document.getElementById('embyNodePanel'); if (!panel) return;
+            const open = panel.style.display === 'block';
+            panel.style.display = open ? 'none' : 'block';
+            if (!open) {
+                renderEmbyNodeOptions();
+                setTimeout(function () { const q = document.getElementById('embyNodeSearch'); if (q) q.focus(); }, 0);
+            }
+        }
+        function closeEmbyNodePicker() { const p = document.getElementById('embyNodePanel'); if (p) p.style.display = 'none'; }
+        function selectAllEmbyNodes() {
+            const arr = window._embySelectedNodes || [];
+            filteredEmbyRoutes().forEach(function (r) { const p = String(r.prefix || ''); if (p && arr.indexOf(p) < 0) arr.push(p); });
+            window._embySelectedNodes = arr;
+            renderEmbyNodeChips(); renderEmbyNodeOptions();
+        }
+        function clearEmbyNodes() {
+            window._embySelectedNodes = [];
+            renderEmbyNodeChips(); renderEmbyNodeOptions();
+        }
+        document.addEventListener('click', function (e) {
+            const box = document.getElementById('embyNodePicker');
+            if (box && !box.contains(e.target)) closeEmbyNodePicker();
+        });
+        async function loadEmbyNodes() {
+            try {
+                const res = await fetch('/api/routes', { cache: 'no-store' });
+                const data = await res.json();
+                const rs = Array.isArray(data) ? data : [];
+                window._embyRoutes = rs;
+                const cur = window._embySelectedNodes || [];
+                window._embySelectedNodes = cur.filter(function (p) { return rs.some(function (r) { return String(r.prefix) === String(p); }); });
+                renderEmbyNodeChips(); renderEmbyNodeOptions();
+            } catch (e) {}
+        }
+        async function loadEmbyUsers() {
+            const box = document.getElementById('embyUserList'); if (!box) return;
+            await loadEmbyNodes();
+            try {
+                const res = await fetch('/api/emby-users'); const d = await res.json();
+                if (!d.success) { box.innerHTML = '<span style="color:var(--text-sec);font-size:12px;">加载失败：' + escHtml(d.error || '') + '</span>'; return; }
+                const us = d.users || []; window._embyUsers = us;
+                const nm = embyNodeMap();
+                if (!us.length) { box.innerHTML = '<div style="color:var(--text-sec);font-size:12px;">暂无 Emby 子用户</div>'; return; }
+                box.innerHTML = us.map(function (u) {
+                    const nps = (Array.isArray(u.node_prefixes) && u.node_prefixes.length) ? u.node_prefixes : (u.node_prefix ? [u.node_prefix] : []);
+                    const nodeText = nps.length ? nps.map(function (p) { return escHtml(embyNodeText(p, nm)); }).join('<br>') : '未绑定节点';
+                    return '<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;background:var(--bg);">'
+                        + '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center;">'
+                        + '<div><b>' + escHtml(u.name || u.username) + '</b> <span style="color:var(--text-sec);font-size:12px;">/' + escHtml(u.username) + '/</span>' + (u.enabled ? '' : ' <span style="color:#ff3b30;font-size:12px;">已停用</span>') + '</div>'
+                        + '<div style="font-size:12px;color:var(--text-sec);">Emby 子用户</div></div>'
+                        + '<div style="font-size:11px;color:var(--text-sec);margin:4px 0 0;line-height:1.6;">所属节点：<br>' + nodeText + '</div>'
+                        + (u.note ? '<div style="font-size:11px;color:var(--text-sec);margin:4px 0 0;">备注：' + escHtml(u.note) + '</div>' : '')
+                        + '<div style="font-size:11px;color:var(--text-sec);margin:4px 0 8px;">最近登录：' + escHtml(u.last_login || '从未') + '</div>'
+                        + '<div style="display:flex;gap:6px;flex-wrap:wrap;">'
+                        + '<button class="btn-ghost" style="font-size:12px;padding:4px 10px;" onclick="embyUserResetPw(' + u.id + ')">改密码</button>'
+                        + '<button class="btn-ghost" style="font-size:12px;padding:4px 10px;" onclick="embyUserToggle(' + u.id + ',' + (u.enabled ? 0 : 1) + ')">' + (u.enabled ? '停用' : '启用') + '</button>'
+                        + '<button class="btn-del" style="font-size:12px;padding:4px 10px;" onclick="embyUserDelete(' + u.id + ')">删除</button></div></div>';
+                }).join('');
+            } catch (e) { box.innerHTML = '<span style="color:var(--text-sec);font-size:12px;">加载失败</span>'; }
+        }
+        async function createEmbyUser() {
+            const nodes = (window._embySelectedNodes || []).slice();
+            const name = document.getElementById('newEmbyName').value.trim();
+            const username = document.getElementById('newEmbyUsername').value.trim().toLowerCase();
+            const password = document.getElementById('newEmbyPass').value.trim();
+            if (!nodes.length) { alert('请至少选择一个所属节点'); return; }
+            if (!username || password.length < 6) { alert('请填写 Emby 登录名，密码至少 6 位'); return; }
+            const d = await embyUserApi({ action: 'create', name, username, password, node_prefixes: nodes });
+            if (d.success) {
+                const list = nodes.map(function (p) { return '/' + p; }).join('、');
+                const urls = nodes.map(function (p) { return 'https://' + location.host + '/' + p + '/emby'; }).join('\\n');
+                alert('Emby 子用户已创建\\n\\n所属节点：' + list + '\\n登录名：' + username + '\\n密码：' + password + '\\n播放器地址：\\n' + urls + '\\n\\n该账号只在这些节点生效；密码只存哈希，忘记只能改密。');
+                ['newEmbyName', 'newEmbyUsername', 'newEmbyPass'].forEach(function (id) { document.getElementById(id).value = ''; });
+                loadEmbyUsers();
+            } else alert(d.error || '创建失败');
+        }
+        async function embyUserResetPw(id) {
+            const v = prompt('输入新的 Emby 密码（6位以上）', ''); if (v === null) return;
+            const pw = v.trim(); if (pw.length < 6) { alert('密码至少 6 位'); return; }
+            const d = await embyUserApi({ action: 'resetpw', id, password: pw });
+            if (d.success) { alert('Emby 密码已更新，旧登录已失效'); loadEmbyUsers(); } else alert(d.error || '操作失败');
+        }
+        async function embyUserToggle(id, en) {
+            const d = await embyUserApi({ action: 'update', id, enabled: !!en });
+            if (d.success) { showToast(en ? 'Emby 子用户已启用' : 'Emby 子用户已停用'); loadEmbyUsers(); } else alert(d.error || '操作失败');
+        }
+        async function embyUserDelete(id) {
+            const u = (window._embyUsers || []).find(function (x) { return x.id === id; });
+            if (!confirm('确定删除 Emby 子用户「' + ((u && (u.name || u.username)) || id) + '」？\\n其 token 和观看记录会一并删除，不可恢复。')) return;
+            const d = await embyUserApi({ action: 'delete', id });
+            if (d.success) { showToast('已删除'); loadEmbyUsers(); } else alert(d.error || '删除失败');
         }
 
         // ============ 真用户系统:管理员用户管理 + 用户个人视图 ============
@@ -5374,6 +6323,7 @@ function toSvg(s){
 
         document.getElementById('addForm').onsubmit = async (e) => {
             e.preventDefault();
+            if (nodeSaveFlow && nodeSaveFlow.pending) return;
             const oldPrefix = document.getElementById('oldPrefix').value;
             const remark = document.getElementById('remark').value.trim();
             const prefix = document.getElementById('prefix').value.trim().replace(/^\\/+/g, '');
@@ -5406,36 +6356,11 @@ function toSvg(s){
 
             if (!target) return showToast(' 请至少填写一个主线路地址');
 
-            try {
-                const res = await fetch('/api/routes', {
-                    method: 'POST',
-                    body: JSON.stringify({oldPrefix, prefix, target, mode, remark, icon, cache_img, fakeIp, watchLimit, tgBotUrl, nodeUser, nodePass, redirect_direct, redirect_rules, emosId, emosName, emosAggregate, strmOpt, forceDirect})
-                });
-                const data = await res.json();
-                if(!data.success) throw new Error(data.error || '部署失败');
-
-                document.getElementById('addForm').reset();
-                updateNodeBotPreview();
-                document.getElementById('oldPrefix').value = '';
-                selectIcon('', '默认');
-                document.getElementById('nodeCache').checked = true;
-                document.getElementById('nodeRedirectDirect').checked = false;
-                document.getElementById('nodeStrmOpt').checked = false;
-                document.getElementById('nodeRulesEnable').checked = false;
-                renderRulesList([]);
-                document.getElementById('submitBtn').textContent = '保存部署';
-                resetTargetInputs();
-
-                showToast(' 节点部署成功');
-                // 保存成功后自动关窗（编辑与新增一致）
-                document.getElementById('nodeModal').style.display = 'none';
-                load();
-            } catch(err) {
-                showToast(' 保存失败: ' + err.message);
-            }
+            await saveNodeWithGlow({oldPrefix, prefix, target, mode, remark, icon, cache_img, fakeIp, watchLimit, tgBotUrl, nodeUser, nodePass, redirect_direct, redirect_rules, emosId, emosName, emosAggregate, strmOpt, forceDirect});
         };
 
         async function del(prefix) {
+            if (nodeSaveFlow && nodeSaveFlow.pending && [nodeSaveFlow.payload.oldPrefix, nodeSaveFlow.payload.prefix].includes(prefix)) return showToast('节点正在保存，完成后再删除');
             if(confirm('确定删除节点 /' + prefix + ' ?')) {
                 await fetch('/api/routes?prefix=' + prefix, { method: 'DELETE' });
                 showToast(' 节点已移除');
@@ -6312,7 +7237,7 @@ function tgIsDark(){ try { return document.body.classList.contains('dark') || lo
 function tgSyncTheme(dark){
     var f = document.getElementById('tgFrame');
     if (!f || !f.contentWindow) return;
-    try { f.contentWindow.postMessage({ type: 'emby-theme', dark: !!dark, theme: document.documentElement.getAttribute('data-panel-theme') || 'nebula' }, '*'); } catch (e) {}
+    try { f.contentWindow.postMessage({ type: 'emby-theme', dark: !!dark }, '*'); } catch (e) {}
 }
 function openTgPanel(){
     var o = document.getElementById('tgOverlay'), f = document.getElementById('tgFrame');
@@ -6339,6 +7264,10 @@ document.addEventListener('keydown', function(e){ if (e.key === 'Escape') closeT
     <button class="ds-dock-item active" onclick="switchDsView('nodes', this)">
         <svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>
         <span>节点</span>
+    </button>
+    <button class="ds-dock-item" onclick="switchDsView('overview', this)">
+        <svg viewBox="0 0 24 24"><path d="M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z"/></svg>
+        <span>总览</span>
     </button>
     <button class="ds-dock-item" onclick="switchDsView('speed', this)">
         <svg viewBox="0 0 24 24"><path d="M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z"/></svg>
@@ -6367,13 +7296,2243 @@ window.addEventListener('DOMContentLoaded', () => {
     initRole();
 });
 </script>
+<!-- SHADER_FLOOD_START -->
+<style>
+/* One shared canvas sits between existing card backgrounds and their real DOM. */
+#view-nodes{position:relative;isolation:isolate;container-type:inline-size}
+#view-nodes>.card:has(.sf-bound-card),#view-nodes .emby-card{backdrop-filter:none;-webkit-backdrop-filter:none;transform:none}
+#view-nodes .mode-card,#view-nodes .emby-card{min-width:0;transform:none;transition:color 200ms,border-color 200ms,box-shadow 200ms;touch-action:pan-y}
+#view-nodes .emby-card{border-radius:28px}
+#view-nodes .mode-card{border:1px solid var(--border)!important;box-shadow:none!important;background:var(--card)}
+#view-nodes .mode-card::before,#view-nodes .mode-card::after,#view-nodes .emby-card::before,#view-nodes .emby-card::after{display:none}
+#view-nodes .mode-card .mc-count{margin-left:auto}
+#view-nodes .mode-card .sf-icon{width:20px;height:20px;border-radius:6px}
+#view-nodes .mode-card .sf-icon svg{width:14px;height:14px}
+#view-nodes .mode-card .mc-name,#view-nodes .mode-card .mc-desc{transition:color 200ms}
+#view-nodes .sf-bound-card[data-sf-active=true]{--text:#fff;--text-sec:rgba(255,255,255,.8);--border:rgba(255,255,255,.25);color:var(--text)}
+#view-nodes .sf-bound-card .card-title-group,#view-nodes .sf-bound-card .info-label{transition:color 200ms}
+#view-nodes .sf-bound-card[data-sf-active=true] :is(.icon-btn,.btn-edit,.btn-del,.action-group){--text:#18181b;--text-sec:#52525b;--border:#e4e4e7;--card:#fff}
+#view-nodes .sf-bound-card .watch-meter{border-radius:12px;padding:10px}
+#view-nodes .sf-bound-card[data-sf-active=true] .watch-meter{background:rgba(0,0,0,.22)}
+#view-nodes .sf-bound-card[data-sf-active=true] .node-detail{--text:#18181b;--text-sec:#52525b;--border:#e4e4e7;color:var(--text)}
+body.dark #view-nodes .sf-bound-card[data-sf-active=true] .node-detail{--text:#f4f4f5;--text-sec:#a1a1aa;--border:#27272a}
+#view-nodes .emby-card .card-title-group>div:last-child{min-width:0;overflow-wrap:anywhere}
+#view-nodes .emby-card .node-detail{min-width:0}
+body:not(.dark) #view-nodes .emby-card .node-detail{background:color-mix(in srgb,var(--bg-soft) 68%,transparent)}
+body:not(.dark) #view-nodes .emby-card .node-detail .action-group{background:color-mix(in srgb,var(--card) 65%,transparent)}
+#view-nodes .sf-status{position:relative;display:block;left:auto;bottom:auto;text-align:right;min-height:0}
+#view-nodes .sf-status:empty{display:none}
+@media(prefers-reduced-motion:reduce){#view-nodes .sf-bound-card *{transition:none!important}}
+</style>
+<script>
+/**
+ * ShaderFlood — procedural DOM/WebGL1 implementation of the supplied specification.
+ * Design reference: Ashish Gogula / Planes, discovered via LeiBox.
+ * SVG geometry: Lucide (ISC), see NOTICE.md. No remote assets or effect dependencies.
+ */
+function createShaderFlood(host, initialOptions = {}, binding = null) {
+  const doc = host.ownerDocument;
+  const win = doc.defaultView;
+  const palettes = [
+    ['#0b2a5c', '#3b8cff', '#cfe4ff'], ['#2b0b40', '#a34dff', '#ead9ff'],
+    ['#5a1670', '#ef5bd8', '#ffd1f3'], ['#003c34', '#19c7a0', '#c6fff0'],
+    ['#4a2600', '#ffa22b', '#ffe9c9'],
+  ];
+  const defaults = [
+    { title: 'Instant deploys', description: "Push to main and it's live worldwide before the kettle boils.", icon: 'rocket' },
+    { title: 'Edge functions', description: 'Run code a few milliseconds from every visitor, not an ocean away.', icon: 'zap' },
+    { title: 'Design tokens', description: 'One source of colour, type and spacing that every surface reads from.', icon: 'palette' },
+    { title: 'Global CDN', description: 'Assets cached in hundreds of cities and purged in under a second.', icon: 'globe' },
+    { title: 'Media pipeline', description: 'Images and video resized, compressed and served in the right format.', icon: 'aperture' },
+    { title: 'Preview links', description: 'Every branch gets its own URL, so reviews happen on the real thing.', icon: 'clapperboard', colors: ['#3a0a0a', '#ff4d3d', '#ffd2c2'] },
+  ];
+  const icons = {
+    rocket: '<path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09"/><path d="M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"/>',
+    zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+    palette: '<path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+    aperture: '<circle cx="12" cy="12" r="10"/><path d="m14.31 8 5.74 9.94"/><path d="M9.69 8h11.48"/><path d="m7.38 12 5.74-9.94"/><path d="M9.69 16 3.95 6.06"/><path d="M14.31 16H2.83"/><path d="m16.62 12-5.74 9.94"/>',
+    clapperboard: '<path d="m12.296 3.464 3.02 3.956"/><path d="M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3z"/><path d="M3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="m6.18 5.276 3.1 3.899"/>',
+    layers: '<path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/>',
+  };
+  const css = \`
+    .sf-scene{position:relative;isolation:isolate;container-type:inline-size;box-sizing:border-box;width:100%;min-width:0;background:var(--sf-background,#fff);color:#18181b;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color-scheme:light}
+    .sf-scene[data-sf-theme=dark]{color-scheme:dark}
+    .sf-layout{box-sizing:border-box;min-height:var(--sf-height,720px);padding:48px;display:flex;align-items:center;justify-content:center}
+    .sf-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;width:100%;max-width:1024px}
+    .sf-card{appearance:none;box-sizing:border-box;position:relative;display:flex;flex-direction:column;align-items:stretch;min-width:0;min-height:256px;margin:0;padding:28px;border:1px solid #e4e4e7;border-radius:28px;background:#fafafa;text-align:left;font:inherit;cursor:pointer;touch-action:pan-y;overflow-wrap:anywhere;-webkit-tap-highlight-color:transparent}
+    .sf-card>*,.sf-bound-card>*{position:relative;z-index:2}
+    .sf-icon{width:48px;height:48px;flex:none;display:grid;place-items:center;border-radius:16px;background:#fff;color:#18181b;box-shadow:inset 0 0 0 1px rgba(0,0,0,.04),0 2px 4px rgba(0,0,0,.035)}
+    .sf-icon svg{width:24px;height:24px}
+    .sf-copy{margin-top:auto;padding-top:40px;display:block}
+    .sf-title{display:block;margin:0;color:#18181b;font-size:24px;line-height:32px;font-weight:600;letter-spacing:-.6px;transition:color 200ms}
+    .sf-description{display:block;margin-top:8px;color:#71717a;font-size:15px;line-height:24px;font-weight:400;transition:color 200ms}
+    [data-sf-theme=dark] .sf-card{background:#18181b;border-color:#27272a}
+    [data-sf-theme=dark] .sf-title{color:#f4f4f5}
+    [data-sf-theme=dark] .sf-description{color:#a1a1aa}
+    .sf-scene .sf-card[data-sf-active=true] .sf-title{color:white}
+    .sf-scene .sf-card[data-sf-active=true] .sf-description{color:rgba(255,255,255,.8)}
+    .sf-card:focus-visible,.sf-bound-card:has(.sf-toggle:focus-visible){outline:2px solid #a1a1aa;outline-offset:4px}
+    .sf-canvas{position:absolute;display:block;pointer-events:none;z-index:1}
+    .sf-status{position:absolute;left:16px;bottom:6px;font:11px/16px ui-sans-serif,system-ui,sans-serif;color:#71717a;z-index:2;pointer-events:none}
+    [data-sf-theme=dark]>.sf-status{color:#a1a1aa}
+    .sf-toggle{position:absolute!important;width:1px!important;height:1px!important;padding:0!important;margin:-1px!important;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
+    .sf-scene::selection,.sf-scene ::selection{background:#cfe4ff;color:#0b2a5c}
+    [data-sf-reduced=true] .sf-title,[data-sf-reduced=true] .sf-description{transition:none}
+    @container(max-width:899.98px){.sf-layout{padding:24px}}
+    @container(max-width:739.98px){.sf-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @container(max-width:569.98px){.sf-grid{grid-template-columns:minmax(0,1fr)}}
+  \`;
+  const vertex = 'attribute vec2 position; varying vec2 vUV; void main(){vUV=position*.5+.5;gl_Position=vec4(position,0.,1.);}';
+  const fragment = \`
+    #extension GL_OES_standard_derivatives : enable
+    precision highp float;
+    varying vec2 vUV;
+    uniform vec2 size, origin;
+    uniform float progress, clock, seed, corner;
+    uniform vec3 deepColor, midColor, lightColor;
+    float hash(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+    float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+    float fbm(vec2 p){float v=0.,a=.533;for(int i=0;i<4;i++){v+=a*noise(p);p=mat2(.8,.6,-.6,.8)*p*2.03+vec2(4.7,1.3);a*=.5;}return v;}
+    void main(){
+      vec2 uv=vUV;
+      vec2 pixel=uv*size;
+      vec2 d=abs(pixel-size*.5)-(size*.5-vec2(1.+corner));
+      float rounded=length(max(d,0.))+min(max(d.x,d.y),0.)-corner;
+      float radius=progress*1.5*length(size)/sqrt(2.);
+      float circle=length(pixel-vec2(origin.x,1.-origin.y)*size)-radius;
+      float alpha=(1.-smoothstep(-.65,.65,rounded))*(1.-smoothstep(-.65,.65,circle));
+      if(alpha<=0.||progress<=0.)discard;
+      vec2 p=(uv-.5)*vec2(size.x/size.y,1.)*2.4+vec2(seed*.173,seed*.097);
+      float t=clock*.15;
+      vec2 q=vec2(fbm(p+vec2(t*.22,-t*.17)),fbm(p+vec2(5.2,1.3)+vec2(-t*.18,t*.23)))-.5;
+      vec2 r=vec2(fbm(p+3.3*q+vec2(1.7,9.2)+t*.13),fbm(p+3.3*q+vec2(8.3,2.8)-t*.12))-.5;
+      float field=fbm(p+3.*r+q);
+      float f=smoothstep(.17,.77,field);
+      vec3 color=mix(deepColor,midColor,smoothstep(.05,.57,f));
+      color=mix(color,lightColor,pow(smoothstep(.72,.99,f),1.7)*.58);
+      float slope=length(vec2(dFdx(field),dFdy(field)))*size.y*.17;
+      float folds=(1.-smoothstep(.006,.034,abs(field-.43)))*.88+(1.-smoothstep(.003,.018,abs(field-.59)))*.24;
+      color=mix(color,deepColor*.28,min(.94,folds));
+      color+=pow(max(0.,1.-slope*2.),8.)*.025*lightColor;
+      color*=mix(.24,1.12,smoothstep(-.08,1.,uv.y));
+      gl_FragColor=vec4(color*alpha,alpha);
+    }
+  \`;
+  const clamp = (v, min = 0, max = 1) => Math.min(max, Math.max(min, v));
+  const hex = value => typeof value === 'string' && /^#(?:[\\da-f]{3}|[\\da-f]{6})$/i.test(value);
+  const rgb = value => {
+    const s = value.length === 4 ? value.slice(1).split('').map(c => c + c).join('') : value.slice(1);
+    return [0, 2, 4].map(i => parseInt(s.slice(i, i + 2), 16) / 255);
+  };
+  function validate(next) {
+    if (!Array.isArray(next.items)) throw new TypeError('ShaderFlood: items must be an array');
+    next.items = next.items.map((item, i) => {
+      if (!item || typeof item.title !== 'string' || typeof item.description !== 'string') throw new TypeError('ShaderFlood: each item needs title and description strings');
+      const colors = item.colors ?? palettes[i % palettes.length];
+      if (!Array.isArray(colors) || colors.length !== 3 || !colors.every(hex)) throw new TypeError('ShaderFlood: colors must contain three hex colors');
+      return { ...item, colors: [...colors] };
+    });
+    if (!Number.isFinite(next.seed) || !Number.isFinite(next.speed)) throw new TypeError('ShaderFlood: seed and speed must be finite');
+    next.speed = clamp(next.speed, 0, 3);
+    if (!['light', 'dark'].includes(next.theme)) throw new TypeError('ShaderFlood: theme must be light or dark');
+    if (next.background != null && !hex(next.background)) throw new TypeError('ShaderFlood: background must be a hex color');
+    if (!Number.isFinite(next.height) || next.height < 0) throw new TypeError('ShaderFlood: height must be nonnegative pixels');
+    if (next.reducedMotion != null && typeof next.reducedMotion !== 'boolean') throw new TypeError('ShaderFlood: reducedMotion must be boolean');
+    return next;
+  }
+  let options = validate({ items: defaults, seed: 0, speed: 1, theme: 'light', background: null, height: 720, reducedMotion: null, ...initialOptions });
+  const scene = binding ? host : doc.createElement('div');
+  const style = doc.createElement('style');
+  style.textContent = css;
+  let grid;
+  if (!binding) {
+    scene.className = 'sf-scene';
+    const layout = doc.createElement('div');
+    layout.className = 'sf-layout';
+    grid = doc.createElement('div');
+    grid.className = 'sf-grid';
+    layout.append(grid);
+    scene.append(layout);
+    host.append(scene);
+  }
+  scene.append(style);
+  const status = doc.createElement('span');
+  status.className = 'sf-status';
+  status.setAttribute('role', 'status');
+  scene.append(status);
+  let canvas, gl = null, ctx = null, program = null, buffer = null, uniforms = {};
+  let cards = [], destroyed = false, raf = 0, lastFrame = null, textureTime = 0;
+  let reduced = false, pointerFocus = false, gesture = null;
+  let canvasBox = { left: 0, top: 0, width: 1, height: 1 }, dpr = 1;
+  const media = win.matchMedia('(prefers-reduced-motion: reduce)');
+  const listeners = [];
+  function listen(target, type, fn, settings) {
+    target.addEventListener(type, fn, settings);
+    listeners.push(() => target.removeEventListener(type, fn, settings));
+  }
+  function releaseGL(lose = true) {
+    if (!gl) return;
+    if (buffer) gl.deleteBuffer(buffer);
+    if (program) gl.deleteProgram(program);
+    if (lose) gl.getExtension('WEBGL_lose_context')?.loseContext();
+    buffer = program = null;
+    gl = null;
+  }
+  function makeCanvas() {
+    const next = doc.createElement('canvas');
+    next.className = 'sf-canvas';
+    next.setAttribute('aria-hidden', 'true');
+    if (canvas) { canvas.removeEventListener('webglcontextlost', contextLost); canvas.replaceWith(next); }
+    else scene.append(next);
+    canvas = next;
+  }
+  function fallback(message) {
+    releaseGL();
+    makeCanvas();
+    ctx = canvas.getContext('2d');
+    scene.dataset.sfRenderer = ctx ? 'canvas2d' : 'unavailable';
+    status.textContent = ctx ? 'canvas2d · ' + message : '画布不可用 · 卡片交互仍可用';
+  }
+  function contextLost(event) {
+    event.preventDefault();
+    fallback('WebGL 已中断，使用渐变与曲线回退');
+    invalidate();
+  }
+  function setupRenderer() {
+    makeCanvas();
+    try {
+      gl = canvas.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: true });
+      if (!gl || !gl.getExtension('OES_standard_derivatives')) throw new Error('WebGL derivatives unavailable');
+      const shaders = [];
+      try {
+        for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+          const shader = gl.createShader(type);
+          shaders.push(shader);
+          gl.shaderSource(shader, source);
+          gl.compileShader(shader);
+          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+        }
+        program = gl.createProgram();
+        shaders.forEach(shader => gl.attachShader(program, shader));
+        gl.linkProgram(program);
+        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      } finally { shaders.forEach(shader => gl.deleteShader(shader)); }
+      gl.useProgram(program);
+      buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+      const location = gl.getAttribLocation(program, 'position');
+      gl.enableVertexAttribArray(location);
+      gl.vertexAttribPointer(location, 2, gl.FLOAT, false, 0, 0);
+      for (const name of ['size', 'origin', 'progress', 'clock', 'seed', 'corner', 'deepColor', 'midColor', 'lightColor']) uniforms[name] = gl.getUniformLocation(program, name);
+      canvas.addEventListener('webglcontextlost', contextLost);
+      scene.dataset.sfRenderer = 'webgl';
+    } catch { fallback('WebGL 不可用，使用渐变与曲线回退'); }
+  }
+  const resizeObserver = new win.ResizeObserver(() => invalidate());
+  const intersectionObserver = new win.IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const card = cards.find(c => c.el === entry.target);
+      if (card) card.visible = entry.isIntersecting;
+    }
+    invalidate();
+  });
+  function svg(key) {
+    const box = doc.createElement('span');
+    box.className = 'sf-icon';
+    box.setAttribute('aria-hidden', 'true');
+    box.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + (Object.hasOwn(icons, key) ? icons[key] : icons.layers) + '</svg>';
+    return box;
+  }
+  function reflect(card) {
+    card.el.dataset.sfActive = String(!!card.target);
+    card.control.setAttribute('aria-pressed', String(!!card.target));
+  }
+  function rebuild() {
+    const previous = cards;
+    const focused = previous.findIndex(c => c.control === doc.activeElement);
+    resizeObserver.disconnect();
+    intersectionObserver.disconnect();
+    if (!binding) {
+      grid.replaceChildren();
+      for (const item of options.items) {
+        const el = doc.createElement('button');
+        el.type = 'button';
+        el.className = 'sf-card';
+        const copy = doc.createElement('span');
+        copy.className = 'sf-copy';
+        const title = doc.createElement('span');
+        title.className = 'sf-title';
+        title.textContent = item.title;
+        const description = doc.createElement('span');
+        description.className = 'sf-description';
+        description.textContent = item.description;
+        copy.append(title, description);
+        el.append(svg(item.icon), copy);
+        grid.append(el);
+      }
+    }
+    const elements = [...scene.querySelectorAll(binding ? binding.cards : '.sf-card')];
+    cards = elements.map((el, i) => {
+      const old = binding ? previous.find(c => c.el === el) : previous[i];
+      let control = el;
+      if (binding) {
+        el.classList.add('sf-bound-card');
+        control = el.querySelector('.sf-toggle');
+        if (!control) {
+          control = doc.createElement('button');
+          control.type = 'button';
+          control.className = 'sf-toggle';
+          control.textContent = '切换液体效果：' + (el.querySelector('.mc-name,.card-title-group')?.textContent.trim() || '卡片');
+          if (el.matches('.mode-card')) control.textContent = el.dataset.mode === 'all' ? '显示全部节点' : '管理' + el.querySelector('.mc-name').textContent + '模式';
+          el.prepend(control);
+        }
+      }
+      const colors = options.items[i]?.colors ?? palettes[i % palettes.length];
+      const card = { progress: 0, target: 0, from: 0, origin: [.5, .5], started: 0, duration: 0, ...old, el, control, colors, rgb: colors.map(rgb), index: i, visible: false };
+      reflect(card);
+      resizeObserver.observe(el);
+      intersectionObserver.observe(el);
+      return card;
+    });
+    resizeObserver.observe(scene);
+    if (!binding && focused >= 0 && cards.length) {
+      pointerFocus = true;
+      cards[Math.min(focused, cards.length - 1)].control.focus({ preventScroll: true });
+      pointerFocus = false;
+    }
+    invalidate();
+  }
+  function sample(card, now) {
+    if (reduced || !card.duration) card.progress = card.target;
+    else {
+      const t = clamp((now - card.started) / card.duration);
+      card.progress = card.from + (card.target - card.from) * (1 - (1 - t) ** 3);
+    }
+  }
+  function setTarget(card, target, origin = [.5, .5]) {
+    if (!card || card.target === target) return;
+    const now = win.performance.now();
+    sample(card, now);
+    card.from = card.progress;
+    card.target = target;
+    card.origin = origin;
+    card.started = now;
+    card.duration = target ? 520 : 420;
+    if (reduced) card.progress = target;
+    reflect(card);
+    invalidate();
+  }
+  function point(card, event) {
+    const rect = card.el.getBoundingClientRect();
+    return [clamp((event.clientX - rect.left) / rect.width), clamp((event.clientY - rect.top) / rect.height)];
+  }
+  function findCard(target) {
+    if (!(target instanceof win.Element)) return null;
+    const el = target.closest(binding ? binding.cards : '.sf-card');
+    return cards.find(c => c.el === el) || null;
+  }
+  function isControl(event, card) {
+    const control = event.target.closest('button,a,input,select,textarea,[contenteditable],.drag-handle,[onclick]');
+    return control && control !== card.el && control !== card.control;
+  }
+  function closeOthers(except) { cards.forEach(c => { if (c !== except) setTarget(c, 0); }); }
+  listen(scene, 'pointerover', event => {
+    if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+    const card = findCard(event.target);
+    if (card && !card.el.contains(event.relatedTarget)) setTarget(card, 1, point(card, event));
+  });
+  listen(scene, 'pointerout', event => {
+    if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return;
+    const card = findCard(event.target);
+    if (card && !card.el.contains(event.relatedTarget)) setTarget(card, 0, point(card, event));
+  });
+  listen(doc, 'pointerdown', event => {
+    pointerFocus = true;
+    const card = findCard(event.target);
+    if (!card) { closeOthers(null); gesture = null; return; }
+    gesture = { card, x: event.clientX, y: event.clientY, id: event.pointerId, moved: false, type: event.pointerType };
+  }, { passive: true });
+  listen(doc, 'pointermove', event => {
+    if (gesture?.id === event.pointerId && Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) > 8) gesture.moved = true;
+  }, { passive: true });
+  listen(doc, 'pointerup', event => {
+    if (gesture?.id === event.pointerId) {
+      const { card, type, moved } = gesture;
+      if (type === 'touch' && !moved && findCard(event.target) === card && !isControl(event, card)) {
+        const target = card.el.matches('.mode-card') ? 1 : 1 - card.target;
+        closeOthers(card);
+        setTarget(card, target, point(card, event));
+      }
+    }
+    gesture = null;
+    pointerFocus = false;
+  }, { passive: true });
+  listen(doc, 'pointercancel', () => { gesture = null; pointerFocus = false; }, { passive: true });
+  listen(scene, 'click', event => {
+    const card = findCard(event.target);
+    if (card && card.el.matches('.mode-card')) { closeOthers(card); setTarget(card, 1, event.detail ? point(card, event) : [.5, .5]); return; }
+    // Native/assistive button activation; pointer gestures are handled above.
+    if (card && event.detail === 0 && !isControl(event, card)) { closeOthers(card); setTarget(card, 1 - card.target); }
+  });
+  listen(scene, 'focusin', event => {
+    const card = findCard(event.target);
+    if (card && !pointerFocus && !card.el.contains(event.relatedTarget)) setTarget(card, 1);
+  });
+  listen(scene, 'focusout', event => {
+    const card = findCard(event.target);
+    if (card && !card.el.contains(event.relatedTarget)) setTarget(card, 0);
+  });
+  listen(doc, 'keydown', () => { pointerFocus = false; }, true);
+  listen(scene, 'keydown', event => {
+    const card = findCard(event.target);
+    if (!card || isControl(event, card)) return;
+    if (event.key === 'Escape') { event.preventDefault(); setTarget(card, 0); return; }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      if (!event.repeat) {
+        if (card.el.matches('.mode-card')) card.el.click();
+        else { closeOthers(card); setTarget(card, 1 - card.target); }
+      }
+      return;
+    }
+    const visible = cards.filter(c => c.el.getClientRects().length);
+    const index = visible.indexOf(card);
+    let next;
+    if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = visible.length - 1;
+    else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = (index + 1) % visible.length;
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = (index - 1 + visible.length) % visible.length;
+    if (next != null) { event.preventDefault(); visible[next].control.focus(); }
+  });
+  function measure() {
+    const rect = scene.getBoundingClientRect();
+    // Allocate only the visible slice, even for very long single-column lists.
+    const top = Math.max(rect.top, 0), bottom = Math.min(rect.bottom, win.innerHeight);
+    const left = Math.max(rect.left, 0), right = Math.min(rect.right, win.innerWidth);
+    canvasBox = { left, top, width: Math.max(1, right - left), height: Math.max(1, bottom - top) };
+    dpr = Math.min(win.devicePixelRatio || 1, 1.5);
+    canvas.style.left = (left - rect.left - scene.clientLeft) + 'px';
+    canvas.style.top = (top - rect.top - scene.clientTop) + 'px';
+    canvas.style.width = canvasBox.width + 'px';
+    canvas.style.height = canvasBox.height + 'px';
+    const width = Math.round(canvasBox.width * dpr), height = Math.round(canvasBox.height * dpr);
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+  }
+  function clear() {
+    if (gl) { gl.disable(gl.SCISSOR_TEST); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); }
+    else if (ctx) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); }
+  }
+  function drawGL(card, rect, time) {
+    const x = Math.round((rect.left - canvasBox.left) * dpr);
+    const y = Math.round((canvasBox.top + canvasBox.height - rect.bottom) * dpr);
+    const w = Math.round(rect.width * dpr), h = Math.round(rect.height * dpr);
+    gl.viewport(x, y, w, h);
+    gl.scissor(x, y, w, h);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.uniform2f(uniforms.size, rect.width, rect.height);
+    gl.uniform2fv(uniforms.origin, card.origin);
+    gl.uniform1f(uniforms.progress, card.progress);
+    gl.uniform1f(uniforms.clock, time);
+    gl.uniform1f(uniforms.seed, options.seed + card.index * 7.31);
+    gl.uniform1f(uniforms.corner, card.corner);
+    gl.uniform3fv(uniforms.deepColor, card.rgb[0]);
+    gl.uniform3fv(uniforms.midColor, card.rgb[1]);
+    gl.uniform3fv(uniforms.lightColor, card.rgb[2]);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+  }
+  function draw2D(card, rect, time) {
+    const w = rect.width, h = rect.height;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, (rect.left - canvasBox.left) * dpr, (rect.top - canvasBox.top) * dpr);
+    ctx.beginPath(); ctx.roundRect(1, 1, w - 2, h - 2, card.corner); ctx.clip();
+    ctx.beginPath(); ctx.arc(card.origin[0] * w, card.origin[1] * h, card.progress * 1.5 * Math.hypot(w, h) / Math.SQRT2, 0, Math.PI * 2); ctx.clip();
+    const phase = time * .15 + options.seed * .173 + card.index * 7.31;
+    const gradient = ctx.createLinearGradient(0, h, w * (.6 + Math.sin(phase) * .2), 0);
+    gradient.addColorStop(0, card.colors[0]); gradient.addColorStop(.65, card.colors[1]); gradient.addColorStop(1, card.colors[2]);
+    ctx.fillStyle = gradient; ctx.fillRect(0, 0, w, h);
+    for (let i = 0; i < 18; i++) {
+      const y = h * i / 16, wave = Math.sin(phase + i * .65) * h * .17;
+      ctx.beginPath(); ctx.moveTo(-20, y);
+      ctx.bezierCurveTo(w * .3, y + wave, w * .62, y - wave * 1.6, w + 20, y + Math.cos(phase + i) * 40);
+      ctx.strokeStyle = card.colors[0]; ctx.globalAlpha = .14 + (i % 3) * .1; ctx.lineWidth = 1 + (i % 3); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    const shade = ctx.createLinearGradient(0, 0, 0, h);
+    shade.addColorStop(0, 'rgba(0,0,0,0)'); shade.addColorStop(1, 'rgba(0,0,0,.65)');
+    ctx.fillStyle = shade; ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+  }
+  function stop() { if (raf) win.cancelAnimationFrame(raf); raf = 0; lastFrame = null; }
+  function frame(now) {
+    raf = 0;
+    if (destroyed || doc.hidden) { lastFrame = null; return; }
+    const dt = lastFrame == null ? 0 : Math.min(.08, (now - lastFrame) / 1000);
+    lastFrame = now;
+    if (!reduced) textureTime += dt * options.speed;
+    measure();
+    clear();
+    let animate = false;
+    for (const card of cards) {
+      sample(card, now);
+      if (!card.visible || card.el.classList.contains('ng-card')) continue;
+      const rect = card.el.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.bottom <= 0 || rect.top >= win.innerHeight || rect.right <= 0 || rect.left >= win.innerWidth) continue;
+      // A pointer event can arrive after this frame's timestamp: keep its zero-progress first frame alive.
+      animate ||= !reduced && (card.progress !== card.target || (card.progress > 0 && options.speed > 0 && (gl || ctx)));
+      if (card.progress <= 0) continue;
+      card.corner = Math.max(0, parseFloat(win.getComputedStyle(card.el).borderTopLeftRadius) - 1);
+      if (gl) drawGL(card, rect, reduced ? 0 : textureTime);
+      else if (ctx) draw2D(card, rect, reduced ? 0 : textureTime);
+    }
+    if (animate) raf = win.requestAnimationFrame(frame);
+    else lastFrame = null;
+  }
+  function invalidate() {
+    if (destroyed) return;
+    if (doc.hidden || !cards.some(c => c.visible && (c.target || c.progress))) { stop(); clear(); canvas.style.width = canvas.style.height = '0px'; return; }
+    if (!raf) raf = win.requestAnimationFrame(frame);
+  }
+  function applyOptions() {
+    reduced = options.reducedMotion ?? media.matches;
+    scene.dataset.sfTheme = options.theme;
+    scene.dataset.sfReduced = String(reduced);
+    if (!binding) {
+      scene.style.setProperty('--sf-background', options.background ?? (options.theme === 'dark' ? '#09090b' : '#ffffff'));
+      scene.style.setProperty('--sf-height', options.height + 'px');
+    }
+    if (reduced) cards.forEach(c => { c.progress = c.target; });
+    invalidate();
+  }
+  listen(media, 'change', applyOptions);
+  listen(win, 'resize', invalidate, { passive: true });
+  listen(win, 'scroll', invalidate, { passive: true, capture: true });
+  listen(doc, 'visibilitychange', invalidate);
+  setupRenderer();
+  rebuild();
+  applyOptions();
+  return {
+    update(patch = {}) {
+      if (destroyed) return;
+      const next = validate({ ...options, ...patch });
+      options = next;
+      if (Object.hasOwn(patch, 'items')) rebuild();
+      applyOptions();
+    },
+    refresh() { if (!destroyed) rebuild(); },
+    getState() {
+      return { renderer: scene.dataset.sfRenderer, running: !!raf, destroyed, textureTime, reducedMotion: reduced,
+        cards: cards.map(({ progress, target, from, origin, started, duration, colors, index }) => ({ progress, target, from, origin: [...origin], started, duration, colors: [...colors], seed: options.seed + index * 7.31 })) };
+    },
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      stop();
+      listeners.forEach(remove => remove());
+      listeners.length = 0;
+      resizeObserver.disconnect();
+      intersectionObserver.disconnect();
+      canvas.removeEventListener('webglcontextlost', contextLost);
+      releaseGL();
+      ctx = null;
+      canvas.width = canvas.height = 0;
+      if (binding) {
+        for (const card of cards) { card.el.classList.remove('sf-bound-card'); delete card.el.dataset.sfActive; card.control.remove(); }
+        for (const key of ['sfRenderer', 'sfTheme', 'sfReduced']) delete scene.dataset[key];
+        canvas.remove(); style.remove(); status.remove();
+      } else scene.remove();
+      cards = [];
+      gesture = null;
+    },
+  };
+}
+
+/* The Worker embeds this adapter and the complete framework-neutral engine. */
+(() => {
+  const host = document.getElementById('view-nodes');
+  if (!host) return;
+  const STORAGE_KEY = 'emby_proxy_liquid_cards';
+  let stored = null;
+  try { stored = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  let enabled = stored !== '0';
+  let instance;
+  const theme = () => document.body.classList.contains('dark') ? 'dark' : 'light';
+  function syncLiquidSwitch() {
+    const btn = document.getElementById('liquidCardSwitch');
+    if (btn) btn.setAttribute('aria-checked', enabled ? 'true' : 'false');
+  }
+  const iconKeys = ['rocket', 'zap', 'palette', 'globe', 'aperture', 'clapperboard'];
+  const modeIcons = [
+    '<path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09"/><path d="M9 12a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.4 22.4 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 .05 5 .05"/>',
+    '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>',
+    '<path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/>',
+    '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>',
+    '<circle cx="12" cy="12" r="10"/><path d="m14.31 8 5.74 9.94M9.69 8h11.48m-13.79 4 5.74-9.94M9.69 16 3.95 6.06M14.31 16H2.83m13.79-4-5.74 9.94"/>',
+    '<path d="m12.296 3.464 3.02 3.956M20.2 6 3 11l-.9-2.4c-.3-1.1.3-2.2 1.3-2.5l13.5-4c1.1-.3 2.2.3 2.5 1.3zM3 11h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zM6.18 5.276l3.1 3.899"/>',
+  ];
+  host.querySelectorAll('.mode-card').forEach((card, index) => {
+    const icon = document.createElement('span');
+    icon.className = 'sf-icon';
+    icon.dataset.icon = iconKeys[index];
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + modeIcons[index] + '</svg>';
+    card.querySelector('.mc-idx').replaceWith(icon);
+  });
+  const nodes = document.getElementById('list-grid');
+  const nodeObserver = new MutationObserver(() => instance?.refresh());
+  const themeObserver = new MutationObserver(() => instance?.update({ theme: theme() }));
+  function mount() {
+    syncLiquidSwitch();
+    if (!enabled || instance) return;
+    instance = createShaderFlood(host, { theme: theme() }, { cards: '.mode-card,.emby-card' });
+    nodeObserver.observe(nodes, { childList: true });
+    themeObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  }
+  function destroy() {
+    nodeObserver.disconnect();
+    themeObserver.disconnect();
+    instance?.destroy();
+    instance = null;
+    syncLiquidSwitch();
+  }
+  function setLiquidCardsEnabled(on) {
+    const next = !!on;
+    if (next === enabled) { syncLiquidSwitch(); return; }
+    enabled = next;
+    try { localStorage.setItem(STORAGE_KEY, enabled ? '1' : '0'); } catch (e) {}
+    if (enabled) mount(); else destroy();
+    syncLiquidSwitch();
+  }
+  window.toggleLiquidCards = function(btn) {
+    const current = btn ? btn.getAttribute('aria-checked') === 'true' : enabled;
+    setLiquidCardsEnabled(!current);
+  };
+  window.setLiquidCardsEnabled = setLiquidCardsEnabled;
+  window.isLiquidCardsEnabled = function(){ return enabled; };
+  mount();
+  document.addEventListener('DOMContentLoaded', syncLiquidSwitch);
+  window.addEventListener('storage', function(event){
+    if (event.key !== STORAGE_KEY) return;
+    enabled = event.newValue !== '0';
+    if (enabled) mount(); else destroy();
+    syncLiquidSwitch();
+  });
+  window.addEventListener('pagehide', destroy);
+  window.addEventListener('pageshow', event => { if (event.persisted) mount(); });
+})();
+
+</script>
+<!-- SHADER_FLOOD_END -->
+<!-- TACTILE_PUSH_START -->
+<style>
+body.dark button.tp-button{--tp-base:#465367;--tp-light:#303b4b;--tp-silver:#202a38;--tp-ink:#e7eef8;--tp-shadow:rgba(0,0,0,.18);--tp-highlight:rgba(148,163,184,.09);--tp-edge-light:rgba(255,255,255,.07);--tp-edge-shadow:rgba(0,0,0,.14)}
+body button.tp-button:is(.icon-btn,.close-x,.purge-mini){--tp-depth:2px;--tp-blur:5px}
+body button.tp-button:is(.btn-danger,.btn-del,.danger,.pill-close){--tp-ink:#9f1239}
+body button.tp-button:is(.btn-submit,.geo-mode-btn.active){--tp-ink:#123e74;--tp-light:#f5fbff;--tp-silver:#c7d5e5}
+body.dark button.tp-button:is(.btn-submit,.geo-mode-btn.active){--tp-ink:#dbeafe;--tp-light:#334e70;--tp-silver:#263b55}
+body.dark button.tp-button:is(.btn-danger,.btn-del,.danger,.pill-close){--tp-ink:#fecdd3}
+body button.tp-button>.tp-label>svg{flex-shrink:0}
+</style>
+<script>
+/** Independent HTML/CSS implementation of the supplied tactile-button brief.
+ * Discovery: LeiBox / tactile-push-button; community design credited to 少荃.
+ */
+function createTactilePushButton(host, initialOptions = {}, binding = null) {
+  const doc = host.ownerDocument;
+  let options = { height: 360, reducedMotion: null, label: 'button', disabled: false, onClick: null, ...initialOptions };
+  function validate(next) {
+    if (!Number.isFinite(next.height) || next.height < 0) throw new TypeError('height must be nonnegative pixels');
+    if (next.reducedMotion != null && typeof next.reducedMotion !== 'boolean') throw new TypeError('reducedMotion must be boolean or null');
+    if (typeof next.label !== 'string' || typeof next.disabled !== 'boolean') throw new TypeError('Invalid label or disabled value');
+    if (next.onClick != null && typeof next.onClick !== 'function') throw new TypeError('onClick must be a function');
+    return next;
+  }
+  validate(options);
+  const css = \`
+    .tp-scene{box-sizing:border-box;display:grid;place-items:center;min-width:0;width:100%;min-height:var(--tp-height,360px);padding:32px 24px;background:#e1e1e1;font-family:ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    .tp-scene>.tp-button{appearance:none;border:0;padding:24px 56px;font:inherit;font-size:48px;line-height:1.2;max-width:100%;cursor:pointer}
+    button.tp-button{--tp-base:#ccd2da;--tp-light:#fafafa;--tp-silver:#d3d6db;--tp-ink:#27272a;--tp-shadow:rgba(45,48,55,.16);--tp-highlight:rgba(255,255,255,.6);--tp-edge-light:rgba(255,255,255,.6);--tp-edge-shadow:rgba(76,78,86,.1);--tp-depth:4px;--tp-blur:10px;--tp-shadow-time:300ms;--tp-surface-time:250ms;position:relative;isolation:isolate;overflow:visible!important;background:color-mix(in srgb,var(--tp-base) 28%,transparent)!important;color:var(--tp-ink)!important;border-color:transparent!important;border-radius:999px!important;text-shadow:none!important;box-shadow:calc(-1*var(--tp-depth)) calc(-1*var(--tp-depth)) var(--tp-blur) var(--tp-highlight),var(--tp-depth) var(--tp-depth) var(--tp-blur) var(--tp-shadow)!important;transform:none!important;filter:none!important;transition:box-shadow var(--tp-shadow-time) ease!important;-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+    .tp-scene>.tp-button{--tp-depth:12px;--tp-blur:24px}
+    button.tp-button::before{content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;opacity:.88;background:linear-gradient(135deg,var(--tp-light),var(--tp-silver));box-shadow:inset 1px 1px 1px var(--tp-edge-light),inset -1px -1px 3px var(--tp-edge-shadow);clip-path:inset(0 round 999px);transform:scale(1);transition:box-shadow var(--tp-shadow-time) ease,clip-path var(--tp-surface-time) ease,transform var(--tp-surface-time) ease!important;pointer-events:none}
+    button.tp-button::after{content:none!important}
+    button.tp-button>.tp-label{display:inline-flex;flex-direction:inherit;align-items:center;justify-content:center;gap:inherit;min-width:0;max-width:100%;vertical-align:middle;position:relative;transform:scale(1);transition:transform var(--tp-surface-time) ease!important;pointer-events:none}
+    button.tp-button>.tp-label *{pointer-events:none}
+    button.tp-button:focus-visible{outline:2px solid #71717a!important;outline-offset:4px}
+    @media(hover:hover){
+      button.tp-button:not(:disabled):hover{box-shadow:0 0 0 transparent,0 0 0 transparent!important}
+      button.tp-button:not(:disabled):hover::before{clip-path:inset(2px round 999px);box-shadow:inset 2px 2px 6px var(--tp-edge-shadow),inset -2px -2px 6px var(--tp-edge-light)}
+      button.tp-button:not(:disabled):hover>.tp-label{transform:scale(.975)}
+    }
+    button.tp-button:not(:disabled):active{box-shadow:0 0 0 transparent,0 0 0 transparent!important}
+    button.tp-button:not(:disabled):active::before{transform:scale(.93);clip-path:inset(2px round 999px);box-shadow:inset 3px 3px 7px var(--tp-edge-shadow),inset -2px -2px 6px var(--tp-edge-light)}
+    button.tp-button:not(:disabled):active>.tp-label{transform:scale(.93)}
+    button.tp-button:disabled{opacity:.5;cursor:not-allowed;box-shadow:none!important}
+    button.tp-button[data-tp-reduced=true]{--tp-shadow-time:0ms;--tp-surface-time:0ms}
+    @media(prefers-reduced-motion:reduce){button.tp-button:not([data-tp-reduced=false]){--tp-shadow-time:0ms;--tp-surface-time:0ms}}
+    @media(forced-colors:active){button.tp-button{border:2px solid ButtonText!important;color:ButtonText!important;background:ButtonFace!important;box-shadow:none!important}button.tp-button::before{background:ButtonFace;box-shadow:none}}
+    .tp-scene ::selection{color:#27272a;background:#fff}
+  \`;
+  const scene = binding ? host : doc.createElement('div');
+  const style = doc.createElement('style');
+  style.textContent = css;
+  let button, observer, destroyed = false;
+  const enhanced = new Set();
+  if (!binding) {
+    scene.className = 'tp-scene';
+    button = doc.createElement('button');
+    button.type = 'button';
+    scene.append(button);
+    host.append(scene);
+  }
+  scene.append(style);
+  function enhance(button) {
+    if (button.matches('.sf-toggle,.ng-ui') || (binding && button.closest('.topbar,.ds-dock,.mode-cards-card,.mode-card-menu,.watch-alert-panel,.watch-meter'))) return;
+    if (button.childNodes.length !== 1 || !button.firstElementChild?.classList.contains('tp-label')) {
+      const label = doc.createElement('span');
+      label.className = 'tp-label';
+      label.append(...button.childNodes);
+      button.append(label);
+    }
+    button.classList.add('tp-button');
+    button.dataset.tpReduced = options.reducedMotion == null ? 'system' : String(options.reducedMotion);
+    enhanced.add(button);
+  }
+  function update(next = {}) {
+    if (destroyed) return;
+    options = validate({ ...options, ...next });
+    if (!binding) {
+      scene.style.setProperty('--tp-height', options.height + 'px');
+      const label = button.querySelector('.tp-label');
+      if (label) label.textContent = options.label;
+      else button.textContent = options.label;
+      button.disabled = options.disabled;
+      enhance(button);
+    } else for (const el of enhanced) el.dataset.tpReduced = options.reducedMotion == null ? 'system' : String(options.reducedMotion);
+  }
+  const onClick = event => options.onClick?.(event);
+  if (binding) {
+    scene.querySelectorAll(binding.buttons).forEach(enhance);
+    observer = new doc.defaultView.MutationObserver(records => {
+      const changed = new Set();
+      for (const record of records) {
+        const parent = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        const button = parent?.closest(binding.buttons);
+        if (button && scene.contains(button)) changed.add(button);
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.matches(binding.buttons)) changed.add(node);
+          node.querySelectorAll(binding.buttons).forEach(button => changed.add(button));
+        }
+      }
+      for (const button of enhanced) if (!scene.contains(button)) enhanced.delete(button);
+      changed.forEach(button => { if (scene.contains(button)) enhance(button); });
+    });
+    observer.observe(scene, { childList: true, subtree: true, characterData: true });
+  } else button.addEventListener('click', onClick);
+  update();
+  return {
+    update,
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      observer?.disconnect();
+      button?.removeEventListener('click', onClick);
+      if (binding) {
+        for (const el of enhanced) {
+          const label = el.querySelector(':scope > .tp-label');
+          if (label) label.replaceWith(...label.childNodes);
+          el.classList.remove('tp-button');
+          delete el.dataset.tpReduced;
+        }
+        style.remove();
+      } else scene.remove();
+      enhanced.clear();
+    },
+  };
+}
+
+
+(() => {
+  let buttons;
+  const mount = () => { buttons = createTactilePushButton(document.body, {}, { buttons: 'button:not(.sf-toggle)' }); };
+  mount();
+  window.addEventListener('pagehide', () => buttons.destroy());
+  window.addEventListener('pageshow', event => { if (event.persisted) mount(); });
+})();
+</script>
+<!-- TACTILE_PUSH_END -->
+<!-- NODE_SAVE_GLOW_START -->
+<style>
+#view-nodes .node-save-revealed .info-row:has(.dynamic-url){flex-direction:column;gap:6px}
+#view-nodes .node-save-revealed .action-group:has(.dynamic-url){margin-left:0!important;width:100%;min-width:0}
+#view-nodes .node-save-revealed .dynamic-url{flex:1 1 100%;min-width:0;overflow-wrap:anywhere}
+#view-nodes .node-save-revealed .actual-text .url-list-item{padding:0;margin:0;background:transparent;border:0}
+#view-nodes .emby-card.ng-card .action-group{--text:#131627;--text-sec:#5d6480;--border:#e3e7f4;--card:#f6f7fd;background:var(--card);border-color:var(--border)}
+body.dark #view-nodes .emby-card.ng-card .action-group{--text:#e8eefc;--text-sec:#9aa5c2;--border:#243350;--card:#0b1220}
+.node-save-note{margin:0 0 12px;font-size:13px;color:var(--text-sec);line-height:1.5}
+</style>
+<script>
+/** Independent Canvas2D glow implementation, adapted to node-save confirmation.
+ * Visual reference: Gabriel, discovered through LeiBox / transfer-glow.
+ */
+function createTransferGlow(target, initial = {}, binding = false) {
+  const doc = target.ownerDocument, win = doc.defaultView;
+  const clamp = (n, a = 0, b = 1) => Math.min(b, Math.max(a, n));
+  const smooth = (a, b, p) => { const x = clamp((p - a) / (b - a)); return x * x * (3 - 2 * x); };
+  const fract = n => n - Math.floor(n);
+  const hash = n => fract(Math.sin(n * 127.1 + 311.7) * 43758.5453);
+  let options = { open: true, duration: 5200, height: 840, reducedMotion: null, autoStart: false, awaitResult: false,
+    name: '示例节点', source: 'https://origin.example', direct: 'https://proxy.example/demo', ...initial };
+  function validate(next) {
+    if (!Number.isFinite(next.duration) || !Number.isFinite(next.height) || next.height < 0) throw new TypeError('Invalid duration or height');
+    if (next.reducedMotion != null && typeof next.reducedMotion !== 'boolean') throw new TypeError('Invalid reducedMotion');
+    next.duration = clamp(next.duration, 1200, 15000);
+    return next;
+  }
+  validate(options);
+  const css = \`
+    .ng-scene{box-sizing:border-box;min-width:0;width:100%;min-height:var(--ng-height,840px);padding:24px;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;background:#f4f4f2;font-family:Arial,Helvetica,sans-serif}
+    .ng-demo{box-sizing:border-box;min-width:0;width:100%;max-width:530px;border:1px solid #e4e4e0;border-radius:28px;padding:24px;background:#fff;color:#141416}
+    .ng-demo dl{margin:20px 0;display:grid;gap:16px}.ng-demo dt{font-size:13px;color:#71717a}.ng-demo dd{margin:5px 0 0;overflow-wrap:anywhere;font-size:15px;line-height:1.5}
+    .ng-card{position:relative;isolation:isolate;z-index:3;overflow:hidden!important;--ng-veil-rgb:255,255,255;--ng-status-color:#48484b;--ng-success:#13a019;--ng-head-blur:0px;--ng-detail-blur:0px;--ng-button-blur:0px;--ng-veil:0;--ng-mist:0;--ng-status-opacity:0;--ng-status-blur:0px;scroll-margin-top:84px}
+    #view-nodes .emby-card.ng-card{--text:#131627;--text-sec:#5d6480;--border:#e3e7f4;background:#fff!important}
+    body.dark .ng-card{--ng-veil-rgb:13,21,38;--ng-status-color:#e8eefc;--ng-success:#61d96c}
+    body.dark #view-nodes .emby-card.ng-card{--text:#e8eefc;--text-sec:#9aa5c2;--border:#243350;background:#0d1526!important}
+    .ng-blur-head{filter:blur(var(--ng-head-blur))}.ng-blur-detail{filter:blur(var(--ng-detail-blur))}.ng-blur-buttons{filter:blur(var(--ng-button-blur))}
+    .ng-card>.ng-feedback{position:relative;z-index:4;margin:0 0 8px;padding-right:42px;filter:blur(var(--ng-head-blur))}
+    .ng-feedback h3{margin:0;font:600 17px/24px Arial,Helvetica,sans-serif;color:var(--text,#141416)}
+    .ng-feedback p{margin:4px 0 0;font:13px/20px Arial,Helvetica,sans-serif;color:var(--text-sec,#515154);overflow-wrap:anywhere}
+    .ng-card[data-ng-revealed=true]>.ng-feedback h3{color:var(--ng-success)}
+    .ng-card[data-ng-state=error]>.ng-feedback h3{color:#d94a56}
+    .ng-card>.ng-veil,.ng-card>.ng-canvas{position:absolute;inset:0;width:100%;height:100%;border-radius:inherit;pointer-events:none;z-index:5}
+    .ng-card>.ng-veil{background:rgb(var(--ng-veil-rgb));opacity:var(--ng-veil)}
+    .ng-card>.ng-canvas{z-index:6;opacity:var(--ng-mist)}
+    .ng-card>.ng-status{position:absolute;z-index:7;left:12px;right:12px;top:46%;display:flex;align-items:center;justify-content:center;gap:11px;pointer-events:none;opacity:var(--ng-status-opacity);filter:blur(var(--ng-status-blur));color:var(--ng-status-color);font:17px/25px Arial,Helvetica,sans-serif}
+    .ng-spinner{width:17px;height:17px;box-sizing:border-box;border:1.3px solid #a3a3a1;border-radius:50%;position:relative;flex:none}
+    .ng-spinner::before{content:'';position:absolute;inset:-1.3px;border:1.3px solid transparent;border-top-color:var(--ng-status-color);border-left-color:var(--ng-status-color);border-radius:inherit}
+    .ng-messages{position:relative;min-width:0;max-width:calc(100% - 28px)}
+    .ng-message{display:block;background:linear-gradient(100deg,var(--ng-status-color) 0%,var(--ng-status-color) 37%,#fafafa 49%,var(--ng-status-color) 61%,var(--ng-status-color) 100%);background-size:250% 100%;background-clip:text;-webkit-background-clip:text;color:transparent;white-space:normal;text-align:center}
+    .ng-message.ng-old{position:absolute;inset:0;animation:ng-label-out 280ms both}
+    .ng-card[data-ng-state=processing]:not([data-ng-reduced=true]) .ng-spinner::before{animation:ng-spin 1050ms linear infinite}
+    .ng-card[data-ng-state=processing]:not([data-ng-reduced=true]) .ng-message:not(.ng-old){animation:ng-label-in 280ms both,ng-shine 2400ms linear infinite}
+    .ng-card[data-ng-paused=true] .ng-spinner::before,.ng-card[data-ng-paused=true] .ng-message{animation-play-state:paused!important}
+    .ng-card>.ng-close{position:absolute;top:14px;right:14px;z-index:9;display:grid;place-items:center;width:32px;height:32px;padding:0;background:var(--bg-soft,#f1f1f1);border:1px solid var(--border,#d9d9d9);border-radius:50%;color:var(--text,#141416);cursor:pointer}
+    .ng-close svg{width:18px;height:18px}
+    .ng-card>.ng-controls{position:relative;z-index:4;display:flex;gap:9px;margin-top:12px;filter:blur(var(--ng-button-blur))}
+    .ng-controls button,.ng-launch{min-height:44px;flex:1;min-width:0;padding:10px 14px;border:1px solid var(--border,#dededb);border-radius:999px;background:var(--bg-soft,#f0f0f0);color:var(--text,#141416);font:14px/22px Arial,Helvetica,sans-serif;cursor:pointer}
+    .ng-controls button:last-child{background:#161618;color:#fff;border-color:transparent}.ng-controls button:disabled{cursor:wait;opacity:.6}
+    .ng-controls button:hover:not(:disabled),.ng-close:hover{filter:brightness(.94)}
+    .ng-card .ng-ui:focus-visible,.ng-launch:focus-visible{outline:2px solid #167b40;outline-offset:4px}
+    .ng-card[data-ng-reduced=true] .ng-spinner{display:none}.ng-card[data-ng-reduced=true] .ng-message{background:none;color:var(--ng-status-color);animation:none!important}
+    .ng-card[data-ng-state=success]>.ng-status,.ng-card[data-ng-state=error]>.ng-status,.ng-card[data-ng-state=confirm]>.ng-status{display:none}
+    @keyframes ng-spin{to{transform:rotate(360deg)}}@keyframes ng-shine{from{background-position:100% 0}to{background-position:-60% 0}}
+    @keyframes ng-label-in{from{transform:translateY(4px);filter:blur(3px);opacity:0}to{transform:none;filter:blur(0);opacity:1}}
+    @keyframes ng-label-out{from{transform:none;filter:blur(0);opacity:1}to{transform:translateY(-5px);filter:blur(3px);opacity:0}}
+    @media(max-width:390px){.ng-demo{padding:18px}.ng-status{font-size:14px}.ng-controls button{padding:10px 8px;font-size:13px}}
+  \`;
+  function element(tag, className, text) { const el = doc.createElement(tag); el.className = className; if (text != null) el.textContent = text; return el; }
+  const style = element('style', 'ng-style'); style.textContent = css;
+  let scene, host = target, sourceValue, directValue, nameValue, launch;
+  if (!binding) {
+    scene = element('section', 'ng-scene'); scene.style.setProperty('--ng-height', options.height + 'px');
+    host = element('article', 'ng-demo');
+    const header = element('header', 'card-header'); nameValue = element('strong', '', options.name); header.append(nameValue);
+    const details = element('dl', 'node-detail');
+    for (const [label, key] of [['源站链接', 'source'], ['直达链接', 'direct']]) {
+      const row = element('div', ''), dt = element('dt', '', label), dd = element('dd', '', '••••••••'); row.append(dt, dd); details.append(row);
+      if (key === 'source') sourceValue = dd; else directValue = dd;
+    }
+    host.append(header, details); launch = element('button', 'ng-launch ng-ui', '查看节点'); launch.type = 'button';
+    scene.append(host, launch); target.append(scene);
+  }
+  doc.head.append(style);
+  const feedback = element('header', 'ng-feedback ng-owned');
+  feedback.setAttribute('aria-live', 'polite');
+  const title = element('h3', ''), subtitle = element('p', ''); feedback.append(title, subtitle);
+  const close = element('button', 'ng-close ng-ui ng-owned'); close.type = 'button'; close.setAttribute('aria-label', '收起保存进度');
+  close.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>';
+  const veil = element('div', 'ng-veil ng-owned'), canvas = element('canvas', 'ng-canvas ng-owned');
+  veil.setAttribute('aria-hidden', 'true'); canvas.setAttribute('aria-hidden', 'true');
+  const ctx = canvas.getContext('2d'), soft = doc.createElement('canvas'), glow = soft.getContext('2d');
+  const status = element('div', 'ng-status ng-owned'), spinner = element('span', 'ng-spinner'), messages = element('span', 'ng-messages');
+  spinner.setAttribute('aria-hidden', 'true'); messages.setAttribute('aria-live', 'polite'); messages.setAttribute('role', 'status'); status.append(spinner, messages);
+  const controls = element('div', 'ng-controls ng-owned');
+  const back = element('button', 'ng-ui', '返回编辑'), done = element('button', 'ng-ui', '保存节点'); back.type = done.type = 'button'; controls.append(back, done);
+  const owned = [feedback, close, veil, canvas, status, controls];
+  let state = 'confirm', elapsed = 0, mistTime = 0, stamp = null, deadline = 0, raf = 0, timers = [], frames = 0;
+  let ready = !options.awaitResult, visible = false, destroyed = false, revealed = false, completed = false, phase = 0;
+  let content = [], blurred = [], hostAttrs = {}, previousFocus = null;
+  const media = win.matchMedia('(prefers-reduced-motion: reduce)');
+  const reduced = () => options.reducedMotion ?? media.matches;
+  const dust = Array.from({ length: 240 }, (_, i) => ({ x: hash(i + 2), phase: hash(i + 20), speed: .16 + hash(i + 600) * .13, size: .25 + hash(i + 100) ** 3 * 1.5, light: .35 + hash(i + 80) * .6, twinkle: 2 + hash(i + 700) * 4 }));
+  function busy(value) {
+    host.setAttribute('aria-busy', String(value));
+    content.forEach(([el, inert]) => { el.inert = value || inert; });
+  }
+  function releaseHost() {
+    content.forEach(([el, inert]) => { el.inert = inert; });
+    blurred.forEach(el => el.classList.remove('ng-blur-head', 'ng-blur-detail', 'ng-blur-buttons'));
+    host.classList.remove('ng-card');
+    for (const name of ['role', 'aria-label', 'aria-busy']) hostAttrs[name] == null ? host.removeAttribute(name) : host.setAttribute(name, hostAttrs[name]);
+    for (const key of ['ngState', 'ngRevealed', 'ngPaused', 'ngReduced']) delete host.dataset[key];
+    for (const key of ['head-blur', 'detail-blur', 'button-blur', 'veil', 'mist', 'status-opacity', 'status-blur']) host.style.removeProperty('--ng-' + key);
+    owned.forEach(el => el.remove());
+  }
+  function tag(el, cls) { el.classList.add(cls); blurred.push(el); }
+  function attach(nextHost) {
+    host = nextHost;
+    hostAttrs = Object.fromEntries(['role', 'aria-label', 'aria-busy'].map(name => [name, host.getAttribute(name)]));
+    content = [...host.children].filter(el => !el.classList.contains('ng-owned')).map(el => [el, el.inert]); blurred = [];
+    for (const [el] of content) {
+      if (el.matches('.card-header')) tag(el, 'ng-blur-head');
+      else if (el.matches('.node-detail,.node-summary')) [...el.children].forEach(child => tag(child, child.matches('.card-footer') || child.querySelector('button') ? 'ng-blur-buttons' : 'ng-blur-detail'));
+      else if (!el.matches('style,.sf-toggle')) tag(el, 'ng-blur-detail');
+    }
+    host.classList.add('ng-card'); host.setAttribute('role', 'region'); host.setAttribute('aria-label', '节点保存进度');
+    host.prepend(feedback); host.append(close, veil, canvas, status, controls);
+    resize.observe(host); intersection.observe(host); busy(state === 'processing');
+    if (binding && state === 'error') content.forEach(([el]) => { el.inert = true; });
+    resizeCanvas(); paint(elapsed / options.duration);
+  }
+  function resizeCanvas() {
+    const r = host.getBoundingClientRect();
+    const w = Math.max(1, Math.min(650, Math.round(r.width * Math.min(win.devicePixelRatio || 1, 1.5))));
+    const h = Math.max(1, Math.round(w * r.height / Math.max(1, r.width)));
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; soft.width = Math.min(320, w); soft.height = Math.max(1, Math.round(soft.width * h / w)); }
+  }
+  function draw(p) {
+    if (!ctx || !glow || reduced()) return;
+    frames++;
+    const w = canvas.width, h = canvas.height, sw = soft.width, sh = soft.height, t = mistTime / options.duration * 5.2;
+    const rise = smooth(.085, .20, p), sweep = smooth(.79, .92, p);
+    const base = 1.19 - .20 * rise + .04 * Math.sin(t * 1.55 + 1.7) - 1.29 * sweep;
+    const breath = 1 + .20 * Math.sin(t * 2.2 - .6);
+    glow.clearRect(0, 0, sw, sh); ctx.clearRect(0, 0, w, h);
+    function wash(x, y, rx, ry, color, alpha) {
+      glow.save(); glow.translate(x * sw, y * sh); glow.scale(rx * sw, ry * sh * breath);
+      const g = glow.createRadialGradient(0, 0, 0, 0, 0, 1.6), rgb = color.join(',');
+      g.addColorStop(0, 'rgba(' + rgb + ',' + alpha + ')'); g.addColorStop(.38, 'rgba(' + rgb + ',' + alpha * .7 + ')'); g.addColorStop(1, 'rgba(' + rgb + ',0)');
+      glow.fillStyle = g; glow.fillRect(-1.6, -1.6, 3.2, 3.2); glow.restore();
+    }
+    wash(.42 + .04 * Math.sin(t * .8), base + .025, .72, .16, [246,104,235], .72);
+    wash(.34 + .06 * Math.sin(t * 1.1), base - .035, .39, .21, [255,162,150], .40);
+    wash(.13 + .035 * Math.cos(t * 1.5), base + .07, .29, .14, [244,98,235], .62);
+    wash(.84 + .035 * Math.sin(t * 1.1), base - .10, .38, .23, [244,112,236], .48);
+    wash(.88 + .035 * Math.sin(t * 1.2), base + .025, .20, .075, [199,60,236], .83);
+    wash(.51 + .055 * Math.sin(t * .95), base + .09, .35, .16, [248,207,68], .98);
+    const colors = [[255,116,217], [255,170,153], [255,214,119], [232,123,241]];
+    for (let i = 0; i < 12; i++) {
+      const life = fract(t * (.17 + hash(i + 70) * .1) + hash(i + 30));
+      wash(hash(i + 12) + Math.sin(life * 4 + i) * .07, base + .16 - life * .36, .10 + hash(i + 22) * .11, .065 + hash(i + 52) * .07, colors[i % 4], Math.sin(life * Math.PI) * .19);
+    }
+    ctx.save(); ctx.beginPath(); ctx.roundRect(0, 0, w, h, parseFloat(win.getComputedStyle(host).borderTopLeftRadius) * w / Math.max(1, host.clientWidth)); ctx.clip();
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'; ctx.filter = 'blur(1.2px)'; ctx.drawImage(soft, 0, 0, w, h); ctx.filter = 'none';
+    const opacity = smooth(.12, .30, p) * (1 - smooth(.90, .96, p));
+    dust.forEach((m, i) => {
+      const life = fract(t * m.speed + m.phase), alpha = Math.sin(life * Math.PI) * m.light * (.72 + .28 * Math.sin(t * m.twinkle + i)) * opacity;
+      ctx.fillStyle = 'rgba(255,255,255,' + alpha + ')'; ctx.beginPath(); ctx.arc((m.x + Math.sin(t * .9 + i) * .012) * w, (base + .22 - life * .34) * h, m.size * w / 530, 0, Math.PI * 2); ctx.fill();
+    });
+    ctx.restore();
+  }
+  function setPhase(next) {
+    if (phase === next) return;
+    phase = next;
+    const old = messages.lastElementChild;
+    messages.replaceChildren();
+    if (old && !reduced()) { old.className = 'ng-message ng-old'; old.setAttribute('aria-hidden', 'true'); messages.append(old); }
+    messages.append(element('span', 'ng-message', next === 1 ? '正在保存节点配置…' : '正在确认保存结果…'));
+  }
+  function reveal() {
+    if (revealed) return;
+    revealed = true; host.dataset.ngRevealed = 'true';
+    title.textContent = '节点已保存'; subtitle.textContent = '源站链接和直达链接已更新';
+    back.hidden = true; done.textContent = '完成';
+    if (!binding) { sourceValue.textContent = options.source; directValue.textContent = options.direct; }
+    options.onReveal?.();
+  }
+  function paint(p) {
+    host.dataset.ngState = state; host.dataset.ngReduced = String(reduced()); host.dataset.ngRevealed = String(revealed);
+    if (state !== 'processing') p = state === 'success' ? 1 : 0;
+    const blur = smooth(0, .09, p) * (1 - smooth(.80, .98, p));
+    const values = {
+      'head-blur': (reduced() ? 0 : blur * 9) + 'px', 'detail-blur': (reduced() ? 0 : blur * 7.2) + 'px',
+      'button-blur': (reduced() ? 0 : smooth(.04, .16, p) * (1 - smooth(.76, .92, p)) * 9) + 'px',
+      veil: reduced() ? blur * .88 : smooth(0, .09, p) * (1 - smooth(.81, .95, p)) * .64,
+      mist: reduced() ? 0 : smooth(.085, .19, p) * (1 - smooth(.88, .96, p)),
+      'status-opacity': reduced() && state === 'processing' ? 1 : smooth(.09, .18, p) * (1 - smooth(.82, .89, p)),
+      'status-blur': (reduced() ? 0 : 6 * (1 - smooth(.11, .22, p)) + 5 * smooth(.81, .88, p)) + 'px',
+    };
+    for (const [key, value] of Object.entries(values)) host.style.setProperty('--ng-' + key, String(value));
+    if (state === 'processing') {
+      setPhase(p < .48 ? 1 : 2);
+      if (p >= .765 && ready) reveal();
+      draw(p);
+    }
+  }
+  function sync(now = win.performance.now()) {
+    if (stamp != null && state === 'processing') {
+      const dt = Math.max(0, now - stamp); mistTime += dt;
+      elapsed = Math.min(ready ? options.duration : options.duration * .74, elapsed + dt);
+    }
+    stamp = now;
+  }
+  function stop() {
+    if (raf) win.cancelAnimationFrame(raf); raf = 0;
+    timers.forEach(id => win.clearTimeout(id)); timers = []; stamp = null;
+  }
+  function finish() {
+    reveal(); state = 'success'; stop(); busy(false); done.disabled = false; back.hidden = true; paint(1); ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    if (host.contains(doc.activeElement)) done.focus({ preventScroll: true });
+    if (!completed) { completed = true; options.onComplete?.(); }
+  }
+  function frame(now) {
+    raf = 0;
+    if (destroyed || state !== 'processing' || doc.hidden || !visible) { stamp = null; return; }
+    sync(now);
+    if (now >= deadline) {
+      paint(elapsed / options.duration);
+      deadline += (Math.floor(Math.max(0, now - deadline) / (1000 / 60)) + 1) * (1000 / 60);
+    }
+    if (ready && elapsed >= options.duration) finish();
+    else raf = win.requestAnimationFrame(frame);
+  }
+  function schedule() {
+    const paused = doc.hidden || !visible;
+    host.dataset.ngPaused = String(paused);
+    if (destroyed || state !== 'processing' || !options.open || paused) { if (stamp != null) sync(); stop(); return; }
+    if (raf || timers.length) return;
+    stamp = win.performance.now(); deadline = stamp;
+    if (!reduced()) raf = win.requestAnimationFrame(frame);
+    else {
+      paint(elapsed ? elapsed / options.duration : .2);
+      if (phase < 2 && elapsed < options.duration * .48) timers.push(win.setTimeout(() => { sync(); setPhase(2); }, options.duration * .48 - elapsed));
+      timers.push(win.setTimeout(() => { sync(); timers = []; if (ready) finish(); else { elapsed = options.duration * .74; stamp = null; paint(.74); } }, Math.max(0, options.duration - elapsed)));
+    }
+  }
+  function reset() {
+    stop(); state = 'confirm'; elapsed = mistTime = 0; ready = !options.awaitResult; revealed = completed = false; phase = 0;
+    title.textContent = '保存节点'; subtitle.textContent = '确认节点配置后保存'; done.textContent = '保存节点'; done.disabled = false; back.hidden = false; back.disabled = false;
+    back.textContent = binding ? '返回编辑' : '取消'; busy(false); messages.replaceChildren(); paint(0);
+    if (!binding) { sourceValue.textContent = directValue.textContent = '••••••••'; }
+  }
+  function start() {
+    if (destroyed || state === 'processing' || !options.open) return;
+    reset(); state = 'processing'; previousFocus = doc.activeElement;
+    title.textContent = '正在保存节点'; subtitle.textContent = '正在提交配置，请稍候'; done.textContent = '保存中…'; done.disabled = back.disabled = true;
+    busy(true); setPhase(1); close.focus({ preventScroll: true }); paint(0); schedule();
+  }
+  function setOpen(value, user = false) {
+    options.open = value;
+    if (!value) { if (stamp != null) sync(); stop(); busy(false); state = 'closed'; owned.forEach(el => { el.hidden = true; }); paint(0); }
+    else { owned.forEach(el => { el.hidden = false; }); reset(); if (options.autoStart) start(); }
+    if (!binding) { host.hidden = !value; launch.hidden = value; }
+    if (user) options.onOpenChange?.(value);
+    if (!value && !binding) launch.focus({ preventScroll: true });
+    else if (!value && previousFocus?.isConnected && previousFocus.getClientRects().length) previousFocus.focus({ preventScroll: true });
+  }
+  const resize = new win.ResizeObserver(() => { resizeCanvas(); if (state === 'processing' && !doc.hidden && visible) paint(elapsed / options.duration); });
+  const intersection = new win.IntersectionObserver(entries => { if (stamp != null) sync(); visible = entries.some(e => e.isIntersecting); stop(); schedule(); });
+  const onVisibility = () => { if (stamp != null) sync(); stop(); schedule(); };
+  const onPreference = () => { if (stamp != null) sync(); stop(); paint(elapsed / options.duration); schedule(); };
+  const onKey = event => { if (event.key === 'Escape' && options.open && host.contains(event.target)) { event.preventDefault(); setOpen(false, true); } };
+  const onClose = () => setOpen(false, true);
+  const onDone = () => { if (state === 'success') setOpen(false, true); else if (state === 'error') options.onRetry?.(); else start(); };
+  const onBack = () => { if (state === 'error' && options.onEdit) options.onEdit(); else setOpen(false, true); };
+  const onLaunch = () => setOpen(true, true);
+  close.addEventListener('click', onClose); done.addEventListener('click', onDone); back.addEventListener('click', onBack); launch?.addEventListener('click', onLaunch);
+  doc.addEventListener('keydown', onKey); doc.addEventListener('visibilitychange', onVisibility); media.addEventListener('change', onPreference);
+  attach(host); reset(); setOpen(options.open);
+  return {
+    start,
+    resolve() { if (destroyed || state !== 'processing') return; if (stamp != null) sync(); ready = true; stop(); schedule(); },
+    fail(message, retryLabel = '重试保存') {
+      if (destroyed) return; stop(); state = 'error'; revealed = false; busy(false); title.textContent = '保存未完成'; subtitle.textContent = String(message);
+      if (binding) content.forEach(([el]) => { el.inert = true; });
+      done.textContent = retryLabel; done.disabled = false; back.hidden = false; back.disabled = false; back.textContent = '返回编辑'; paint(0); ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      if (host.contains(doc.activeElement)) done.focus({ preventScroll: true });
+    },
+    retarget(nextHost, restoreFocus = false) {
+      if (destroyed || nextHost === host) return;
+      if (stamp != null) sync(); stop(); resize.disconnect(); intersection.disconnect(); releaseHost(); visible = false; attach(nextHost);
+      if (revealed) options.onReveal?.();
+      if (restoreFocus) (state === 'processing' ? close : done).focus({ preventScroll: true });
+      schedule();
+    },
+    update(patch = {}) {
+      if (destroyed) return;
+      const next = validate({ ...options, ...patch });
+      if (stamp != null) sync(); stop();
+      elapsed = elapsed / options.duration * next.duration;
+      mistTime = mistTime / options.duration * next.duration;
+      const wasOpen = options.open; options = next;
+      if (!binding) { scene.style.setProperty('--ng-height', options.height + 'px'); nameValue.textContent = options.name; if (revealed) { sourceValue.textContent = options.source; directValue.textContent = options.direct; } }
+      if (wasOpen !== options.open) setOpen(options.open); else { paint(elapsed / options.duration); schedule(); }
+    },
+    getState() { return { state, progress: elapsed / options.duration, revealed, ready, frames, running: !!raf, timers: timers.length, paused: doc.hidden || !visible, destroyed }; },
+    destroy() {
+      if (destroyed) return; destroyed = true; stop(); resize.disconnect(); intersection.disconnect();
+      close.removeEventListener('click', onClose); done.removeEventListener('click', onDone); back.removeEventListener('click', onBack); launch?.removeEventListener('click', onLaunch);
+      doc.removeEventListener('keydown', onKey); doc.removeEventListener('visibilitychange', onVisibility); media.removeEventListener('change', onPreference);
+      releaseHost(); style.remove(); scene?.remove(); canvas.width = canvas.height = soft.width = soft.height = 0; content = []; blurred = [];
+    },
+  };
+}
+
+function findSavedNodeCard(prefix) {
+  return Array.from(document.querySelectorAll('#list-grid .emby-card')).find(card => card.dataset.prefix === prefix);
+}
+
+function expandSavedNodeCard(card, reveal = false) {
+  if (!card) return;
+  const detail = card.querySelector('.node-detail');
+  if (detail) detail.style.display = 'flex';
+  const toggle = card.querySelector('[onclick="toggleNodeDetail(this)"]');
+  if (toggle) { toggle.classList.add('rotated'); toggle.title = '收起'; }
+  if (!reveal) return;
+  card.classList.add('node-save-revealed');
+  for (const el of card.querySelectorAll('.dynamic-url')) {
+    if (!el.classList.contains('secret-text')) continue;
+    el.classList.remove('secret-text'); el.classList.add('actual-text');
+    if (el.id.startsWith('t-')) {
+      const urls = JSON.parse(decodeURIComponent(el.dataset.val));
+      el.replaceChildren(...urls.map((url, index) => {
+        const row = document.createElement('div'); row.className = 'url-list-item';
+        row.textContent = (index ? '[备] ' : '[主] ') + url;
+        return row;
+      }));
+    } else el.textContent = el.dataset.val;
+  }
+}
+
+function syncNodeSaveCard(restoreFocus = false) {
+  const flow = nodeSaveFlow;
+  if (!flow) return;
+  const card = findSavedNodeCard(flow.payload.prefix);
+  if (!card) { flow.glow?.destroy(); flow.glow = null; return; }
+  flow.card = card;
+  expandSavedNodeCard(card, flow.revealed);
+  flow.glow?.retarget(card, restoreFocus);
+}
+
+function focusSavedNode(flow) {
+  const button = flow.card?.querySelector('[onclick^="editNode("]') || document.querySelector('.hero-card button');
+  button?.focus({ preventScroll: true });
+}
+
+function restoreNodeSaveDraft(flow) {
+  if (flow.pending) return;
+  flow.glow?.destroy(); flow.glow = null;
+  const p = flow.payload;
+  if (nodeSaveFlow === flow) nodeSaveFlow = null;
+  if (!flow.saved) load(flow.previous);
+  editNode(p.prefix, p.target, p.mode, p.remark, p.icon, p.cache_img, p.fakeIp, p.watchLimit,
+    p.nodeUser, p.nodePass, p.redirect_direct, p.redirect_rules, p.emosId, p.emosName, p.emosAggregate, p.strmOpt, p.forceDirect);
+  document.getElementById('oldPrefix').value = flow.saved ? p.prefix : p.oldPrefix;
+  document.getElementById('nodeTgBotUrl').value = p.tgBotUrl;
+  updateNodeBotPreview();
+  document.getElementById('nodeModalTitle').textContent = p.oldPrefix || flow.saved ? '编辑节点' : '添加节点';
+  document.getElementById('submitBtn').textContent = p.oldPrefix || flow.saved ? '保存修改' : '保存部署';
+}
+
+function resetSavedNodeForm() {
+  document.getElementById('addForm').reset();
+  document.getElementById('oldPrefix').value = '';
+  updateNodeBotPreview(); selectIcon('', '默认'); resetTargetInputs(); renderRulesList([]);
+  document.getElementById('submitBtn').textContent = '保存部署';
+}
+
+function mountNodeSaveGlow(flow, autoStart = true) {
+  flow.glow = createTransferGlow(flow.card, {
+    autoStart, awaitResult: true, duration: 5200,
+    onReveal() { flow.revealed = true; expandSavedNodeCard(flow.card, true); },
+    onComplete() { if (nodeSaveFlow === flow) showToast('节点已保存，源站和直达链接已展开'); },
+    onRetry() { if (!flow.pending) persistNodeWithGlow(flow); },
+    onEdit() { restoreNodeSaveDraft(flow); },
+    onOpenChange(open) {
+      if (open) return;
+      flow.dismissed = true; flow.glow?.destroy(); flow.glow = null;
+      if (flow.pending) {
+        const note = document.createElement('p'); note.className = 'node-save-note'; note.setAttribute('role', 'status');
+        note.textContent = '正在后台保存节点…'; flow.card.prepend(note);
+        showToast('已收起进度，保存仍在继续');
+      } else {
+        if (nodeSaveFlow === flow) nodeSaveFlow = null;
+        if (!flow.saved) load(flow.previous);
+      }
+      focusSavedNode(flow);
+    },
+  }, true);
+}
+
+async function persistNodeWithGlow(flow) {
+  if (flow.pending || flow.disposed) return;
+  flow.pending = true; flow.dismissed = false;
+  document.getElementById('submitBtn').disabled = true;
+  flow.controller = new AbortController();
+  if (flow.glow?.getState().state === 'error') flow.glow.start();
+  try {
+    if (!flow.saved) {
+      const response = await fetch('/api/routes', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(flow.payload), signal: flow.controller.signal });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.error || '保存失败，请检查配置后重试');
+      flow.saved = true;
+    }
+    const response = await fetch('/api/routes', { signal: flow.controller.signal });
+    const routes = await response.json();
+    if (!response.ok || !Array.isArray(routes)) throw new Error(routes?.error || '读取节点列表失败');
+    if (!routes.some(route => route.prefix === flow.payload.prefix)) throw new Error('列表中尚未找到保存后的节点');
+    if (flow.disposed) return;
+    await load(routes);
+    if (!flow.card?.isConnected) throw new Error('节点列表未能显示，请刷新重试');
+    resetSavedNodeForm();
+    flow.pending = false;
+    if (flow.dismissed) {
+      expandSavedNodeCard(flow.card, true); flow.revealed = true;
+      showToast('节点已保存，源站和直达链接已展开');
+    } else flow.glow?.resolve();
+  } catch (error) {
+    if (flow.disposed) return;
+    flow.pending = false;
+    const message = flow.saved ? '配置已保存，但列表刷新失败：' + error.message :
+      error instanceof TypeError ? '网络连接中断，保存结果未确认；可重试或返回编辑。' : error.message;
+    if (!flow.glow && flow.card?.isConnected) mountNodeSaveGlow(flow, false);
+    flow.glow?.fail(message, flow.saved ? '重试刷新' : '重试保存');
+    showToast(message);
+  } finally {
+    flow.pending = false;
+    if (nodeSaveFlow === flow) document.getElementById('submitBtn').disabled = false;
+  }
+}
+
+async function saveNodeWithGlow(payload) {
+  if (nodeSaveFlow?.pending) return;
+  const previous = (window.globalRoutesData || []).slice();
+  if (previous.some(route => route.prefix === payload.prefix && route.prefix !== payload.oldPrefix)) {
+    showToast('该节点后缀已存在，请换一个后缀'); return;
+  }
+  nodeSaveFlow?.glow?.destroy();
+  const old = previous.find(route => route.prefix === payload.oldPrefix);
+  const draft = { todayBandwidth: '0 B', todayReqs: 0, totalReqs: 0, ...old,
+    prefix: payload.prefix, target: payload.target, mode: payload.mode, remark: payload.remark, icon: payload.icon,
+    cache_img: payload.cache_img, custom_ip: payload.fakeIp, watch_limit: payload.watchLimit, tg_bot_url: payload.tgBotUrl,
+    node_user: payload.nodeUser, node_pass: payload.nodePass, redirect_direct: payload.redirect_direct, redirect_rules: payload.redirect_rules,
+    emos_id: payload.emosId, emos_name: payload.emosName, emos_aggregate: payload.emosAggregate,
+    strm_opt: payload.strmOpt, force_direct: payload.forceDirect };
+  const preview = old ? previous.map(route => route === old ? draft : route) : previous.concat(draft);
+  const flow = { payload, previous, saved: false, pending: true, revealed: false, dismissed: false, disposed: false, glow: null, card: null };
+  nodeSaveFlow = flow;
+  document.getElementById('submitBtn').disabled = true;
+  closeNodeModal();
+  activeModeFilter = ''; document.getElementById('searchNode').value = '';
+  switchDsView('nodes', document.querySelector('.ds-dock-item'));
+  if (document.getElementById('list-grid').style.display === 'none') toggleNodesCollapse();
+  await load(preview);
+  flow.card = findSavedNodeCard(payload.prefix);
+  if (!flow.card) {
+    nodeSaveFlow = null; document.getElementById('submitBtn').disabled = false;
+    openNodeDrawer(); showToast('无法显示节点预览，请重试'); return;
+  }
+  expandSavedNodeCard(flow.card);
+  flow.card.scrollIntoView({ block: 'start', behavior: 'instant' });
+  mountNodeSaveGlow(flow);
+  flow.pending = false;
+  await persistNodeWithGlow(flow);
+}
+
+window.addEventListener('pagehide', () => {
+  if (!nodeSaveFlow) return;
+  nodeSaveFlow.disposed = true; nodeSaveFlow.controller?.abort(); nodeSaveFlow.glow?.destroy();
+  document.getElementById('submitBtn').disabled = false;
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted && nodeSaveFlow?.disposed) { nodeSaveFlow = null; load(); }
+});
+
+</script>
+<template id="ovTpl">
+<div id="view-overview" class="page-view">
+  <div class="ov-head"><span>OVERVIEW</span><h1>总览</h1></div>
+
+  <div class="card ov-card demo-card" id="ovDemoCard">
+    <div class="demo-copy">
+      <div class="ov-card-head demo-head"><h2>反代效果</h2><span class="ov-pill demo-pill"><i></i>自动演示</span></div>
+      <p class="demo-sub">同一部《愚者之夜》，拖动中间圆钮看源站与 CF 反代的差别。</p>
+      <div class="demo-legend"><span class="bad"><i></i>反代前 · 加载失败</span><span class="good"><i></i>反代后 · 流畅播放</span></div>
+      <div class="demo-metrics"><div><span>源站直连</span><b class="bad">连接超时</b></div><div><span>CF 反代</span><b class="good">首帧即播</b></div></div>
+    </div>
+    <div class="demo-stage" id="ovDemoStage" style="--split:72%">
+      <div class="demo-layer demo-before">
+        <img src="https://cdn.jsdelivr.net/gh/MakkaPakka518/ProxyHub_Emby@main/demo/1.jpg" onerror="this.onerror=null;this.src='https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/main/demo/1.jpg'" alt="反代前加载失败" draggable="false">
+        <div class="demo-shade"></div>
+        <div class="demo-top"><span class="demo-tag bad">反代前</span></div>
+        <div class="demo-error"><span class="demo-error-icon">!</span><strong>加载失败</strong><small>连接超时 · 0 KB/s</small><span class="demo-retry">重试</span></div>
+      </div>
+      <div class="demo-layer demo-after">
+        <video id="ovDemoVideo" src="https://cdn.jsdelivr.net/gh/MakkaPakka518/ProxyHub_Emby@main/demo/2.mp4" poster="https://cdn.jsdelivr.net/gh/MakkaPakka518/ProxyHub_Emby@main/demo/1.jpg" muted loop autoplay playsinline preload="auto" onerror="this.onerror=null;this.src='https://raw.githubusercontent.com/MakkaPakka518/ProxyHub_Emby/main/demo/2.mp4'"></video>
+        <div class="demo-shade"></div>
+        <div class="demo-top after"><span class="demo-tag good">反代后</span></div>
+        <div class="demo-speed"><i></i>流畅播放</div>
+      </div>
+      <div class="demo-caption"><strong>愚者之夜</strong><span>第 01 集 · 反代演示</span></div>
+      <div class="demo-divider" id="ovDemoDivider"></div>
+      <button class="demo-handle" id="ovDemoHandle" type="button" role="slider" aria-label="拖动对比反代前后" aria-valuemin="0" aria-valuemax="100" aria-valuenow="72"><span>⇆</span></button>
+    </div>
+  </div>
+
+  <div class="card ov-hero" id="ovHero">
+    <div class="ov-hero-main"><span class="ov-dot" id="ovDot"></span><div class="ov-hero-copy"><div class="ov-status" id="ovStatus">正在读取…</div><div class="ov-sub" id="ovSub">正在汇总节点与播放数据</div></div></div>
+    <div class="ov-hero-meta"><span id="ovVersion">v--</span><span>CF 边缘节点</span></div>
+  </div>
+
+  <div class="ov-kpis">
+    <div class="ov-kpi"><div class="ov-kpi-label">在线节点</div><div class="ov-kpi-value"><strong id="ovOnline">--</strong><span id="ovOnlineTotal">/ --</span></div><div class="ov-kpi-foot" id="ovOnlineFoot">等待测速</div></div>
+    <div class="ov-kpi"><div class="ov-kpi-label">今日播放</div><div class="ov-kpi-value"><strong id="ovTodayPlay">--</strong><span>次</span></div><div class="ov-kpi-foot" id="ovTodayFoot">今日 00:00 起</div></div>
+    <div class="ov-kpi"><div class="ov-kpi-label">今日请求</div><div class="ov-kpi-value"><strong id="ovTodayReq">--</strong><span>次</span></div><div class="ov-kpi-foot" id="ovTodayReqFoot">节点累计</div></div>
+    <div class="ov-kpi"><div class="ov-kpi-label">待处理</div><div class="ov-kpi-value"><strong id="ovIssue">--</strong><span>项</span></div><div class="ov-kpi-foot" id="ovIssueFoot">节点与更新提醒</div></div>
+  </div>
+
+  <div class="card ov-card beam-card" id="ovAlertsCard"><div class="ov-card-head"><h2>待处理</h2><span class="ov-pill" id="ovAlertCount">检查中</span></div><div class="ov-alerts" id="ovAlerts"><div class="ov-empty">正在检查…</div></div></div>
+
+  <div class="card ov-card"><div class="ov-card-head"><h2>节点速览</h2><button class="ov-link" type="button" onclick="ovGoNodes()">全部节点 ›</button></div><div class="ov-nodes" id="ovNodes"><div class="ov-empty">正在读取节点…</div></div></div>
+
+  <div class="card ov-card"><div class="ov-card-head"><h2>今日趋势</h2><span class="ov-pill" id="ovTrendSum">--</span></div><div class="ov-trend-meta"><span>过去 7 天播放</span><span id="ovHot">今日热门：--</span></div><canvas id="ovTrendChart" height="86"></canvas></div>
+
+  <div class="card ov-card" id="ovQuick"><div class="ov-card-head"><h2>快捷操作</h2></div><div class="ov-quick-grid">
+    <button class="ov-quick-btn primary" type="button" onclick="openNodeModal()"><span class="ov-q-ico">+</span><span>添加节点</span></button>
+    <button class="ov-quick-btn" type="button" onclick="ovPingAll()"><span class="ov-q-ico">↻</span><span>全部测速</span></button>
+    <button class="ov-quick-btn" type="button" onclick="purgeCache()"><span class="ov-q-ico">⌫</span><span>清理缓存</span></button>
+    <button class="ov-quick-btn" type="button" onclick="exportConfig()"><span class="ov-q-ico">↓</span><span>导出配置</span></button>
+  </div></div>
+</div>
+</template>
+<style>
+/* 总览 */
+#view-overview{--ov-gap:12px}
+.ov-head{padding:4px 2px 16px}
+.ov-head span{display:block;color:var(--text-sec);font-size:10px;font-weight:800;letter-spacing:.18em;line-height:1}
+.ov-head h1{margin:6px 0 0;font-size:28px;line-height:1.1;letter-spacing:-.03em}
+.ov-hero{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:18px 20px;margin-bottom:12px}
+.ov-hero-main{display:flex;align-items:center;gap:12px;min-width:0}
+.ov-dot{width:11px;height:11px;border-radius:50%;background:var(--text-sec);flex-shrink:0;box-shadow:0 0 0 4px color-mix(in srgb,var(--text-sec) 12%,transparent)}
+.ov-dot.ok{background:#34c759;box-shadow:0 0 0 4px rgba(52,199,89,.16)}
+.ov-dot.warn{background:#ff9500;box-shadow:0 0 0 4px rgba(255,149,0,.16)}
+.ov-dot.bad{background:#ff3b30;box-shadow:0 0 0 4px rgba(255,59,48,.14)}
+.ov-dot.loading{background:var(--primary);box-shadow:0 0 0 4px var(--primary-soft);animation:ovPulse 1.2s ease-in-out infinite}
+@keyframes ovPulse{50%{opacity:.45}}
+.ov-hero-copy{min-width:0}
+.ov-status{font-size:20px;line-height:1.15;font-weight:800;letter-spacing:-.02em}
+.ov-sub{margin-top:4px;font-size:12px;line-height:1.45;color:var(--text-sec)}
+.ov-hero-meta{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex-shrink:0;font-family:var(--font-mono);font-size:11px;color:var(--text-sec);text-align:right}
+.ov-kpis{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.ov-kpi{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 15px;min-width:0}
+.ov-kpi-label{font-size:11px;font-weight:600;color:var(--text-sec)}
+.ov-kpi-value{display:flex;align-items:baseline;gap:5px;margin-top:7px;min-width:0}
+.ov-kpi-value strong{font-size:26px;line-height:1;font-weight:800;letter-spacing:-.04em;color:var(--text);overflow-wrap:anywhere}
+.ov-kpi-value span{font-size:11px;color:var(--text-sec)}
+.ov-kpi-foot{margin-top:7px;font-size:11px;color:var(--text-sec);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ov-card{padding:16px 18px;margin-bottom:12px}
+.ov-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
+.ov-card-head h2{display:flex;align-items:center;gap:7px;margin:0;font-size:15px;font-weight:750;letter-spacing:-.01em}
+.ov-pill{flex-shrink:0;padding:3px 8px;border:1px solid var(--border);border-radius:999px;background:var(--bg-soft);color:var(--text-sec);font-size:11px;font-weight:600;white-space:nowrap}
+.ov-link{padding:0;border:0;background:none;color:var(--primary);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.ov-alerts{display:flex;flex-direction:column;gap:7px}
+.ov-alert{display:flex;align-items:center;gap:10px;padding:10px 11px;border:1px solid var(--border);border-radius:10px;background:var(--bg-soft);cursor:pointer;transition:.18s}
+.ov-alert:hover{border-color:var(--primary);background:var(--primary-soft)}
+.ov-alert-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:var(--text-sec)}
+.ov-alert-dot.bad{background:#ff3b30}.ov-alert-dot.warn{background:#ff9500}.ov-alert-dot.info{background:var(--primary)}.ov-alert-dot.ok{background:#34c759}
+.ov-alert-text{flex:1;min-width:0}
+.ov-alert-title{font-size:12px;font-weight:650}
+.ov-alert-desc{margin-top:2px;font-size:11px;color:var(--text-sec);overflow-wrap:anywhere}
+.ov-alert-arrow{color:var(--text-sec);font-size:15px}
+.ov-empty{padding:10px 2px;font-size:12px;color:var(--text-sec);text-align:center}
+.ov-nodes{display:flex;flex-direction:column}
+.ov-node-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--border);cursor:pointer}
+.ov-node-row:last-child{border-bottom:0;padding-bottom:2px}
+.ov-node-ico{display:flex;align-items:center;justify-content:center;width:34px;height:34px;flex-shrink:0;border:1px solid var(--border);border-radius:9px;background:var(--bg-soft);overflow:hidden}
+.ov-node-ico img{width:100%;height:100%;object-fit:contain;padding:4px}
+.ov-node-ico svg{width:17px;height:17px;color:var(--primary)}
+.ov-node-main{flex:1;min-width:0}
+.ov-node-name{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;min-width:0}
+.ov-node-name span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-node-meta{margin-top:3px;font-size:11px;color:var(--text-sec);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ov-node-stat{flex-shrink:0;text-align:right}
+.ov-node-stat strong{display:block;font-size:12px;font-weight:700}
+.ov-node-stat small{display:block;margin-top:3px;font-size:10px;color:var(--text-sec)}
+.ov-trend-meta{display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;font-size:11px;color:var(--text-sec)}
+.ov-trend-meta span:last-child{text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#ovTrendChart{display:block;width:100%;height:86px}
+.ov-quick-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.ov-quick-btn{display:flex;align-items:center;justify-content:center;gap:7px;min-height:42px;padding:9px 8px;border:1px solid var(--border);border-radius:10px;background:var(--bg-soft);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;transition:.18s}
+.ov-quick-btn:hover{border-color:var(--primary);background:var(--primary-soft)}
+.ov-quick-btn.primary{background:var(--primary);color:var(--on-primary);border-color:var(--primary)}
+.ov-q-ico{font-size:16px;line-height:1}
+
+/* 演示卡 */
+.demo-card{padding:14px 14px 12px}
+.demo-head{margin-bottom:2px}
+.demo-pill{display:inline-flex;align-items:center;gap:5px}
+.demo-pill i{width:5px;height:5px;border-radius:50%;background:var(--primary);box-shadow:0 0 0 3px var(--primary-soft);animation:demoPulse 1.8s ease-in-out infinite}
+.demo-sub{margin:0 0 9px;color:var(--text-sec);font-size:11.5px;line-height:1.5}
+.demo-stage{position:relative;aspect-ratio:16/9;overflow:hidden;isolation:isolate;border-radius:13px;border:1px solid color-mix(in srgb,var(--primary) 16%,var(--border));background:#0c1511;box-shadow:inset 0 0 0 1px rgba(255,255,255,.03),0 10px 24px -20px rgba(11,24,17,.8);touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.demo-layer{position:absolute;inset:0}
+.demo-before{z-index:2;clip-path:inset(0 calc(100% - var(--split,72%)) 0 0);transition:clip-path 1.1s cubic-bezier(.22,.8,.22,1)}
+.demo-after{z-index:1;background:#0c1511}
+.demo-before img,.demo-after video{display:block;width:100%;height:100%;object-fit:cover}
+.demo-before img{filter:grayscale(.55) brightness(.52) saturate(.7);transform:scale(1.015)}
+.demo-after video{filter:saturate(1.06) contrast(1.02)}
+.demo-shade{position:absolute;inset:0;pointer-events:none}
+.demo-before .demo-shade{background:linear-gradient(180deg,rgba(7,12,9,.52),transparent 38%,rgba(7,12,9,.7)),radial-gradient(circle at 50% 48%,rgba(25,40,30,.15),rgba(5,8,6,.36))}
+.demo-after .demo-shade{background:linear-gradient(180deg,rgba(0,0,0,.24),transparent 45%,rgba(0,0,0,.64))}
+.demo-top{position:absolute;top:8px;left:8px;right:8px;z-index:3;display:flex;align-items:center;justify-content:space-between;gap:6px;pointer-events:none}
+.demo-top.after{justify-content:flex-end}
+.demo-top.after .demo-tag{order:2}
+.demo-tag{display:inline-flex;align-items:center;height:20px;padding:0 7px;border:1px solid;border-radius:999px;font-size:9.5px;font-weight:800;letter-spacing:.03em;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.demo-tag.bad{color:#ffd2ca;background:rgba(94,25,20,.62);border-color:rgba(255,130,110,.42)}
+.demo-tag.good{color:#e9ffc3;background:rgba(28,65,25,.6);border-color:rgba(190,243,126,.48)}
+.demo-error{position:absolute;inset:0 0 26px;z-index:3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;color:#fff;text-align:center;pointer-events:none}
+.demo-error-icon{display:grid;place-items:center;width:25px;height:25px;margin-bottom:1px;border:1px solid rgba(255,144,126,.7);border-radius:50%;background:rgba(126,31,24,.55);color:#ffb0a2;font-size:15px;font-weight:800;box-shadow:0 0 0 4px rgba(214,91,75,.08)}
+.demo-error strong{font-size:12.5px;font-weight:800;text-shadow:0 2px 7px rgba(0,0,0,.6)}
+.demo-error small{color:rgba(255,255,255,.68);font-size:9px}
+.demo-retry{margin-top:3px;padding:2px 8px;border:1px solid rgba(255,255,255,.36);border-radius:999px;background:rgba(0,0,0,.2);color:#fff;font-size:8.5px;font-weight:650}
+.demo-caption{position:absolute;left:10px;bottom:8px;z-index:4;display:flex;flex-direction:column;gap:1px;max-width:62%;color:#fff;pointer-events:none;text-shadow:0 2px 8px rgba(0,0,0,.75)}
+.demo-caption strong{font-size:15px;font-weight:850;line-height:1.1;letter-spacing:-.02em}
+.demo-caption span{color:rgba(255,255,255,.76);font-size:8.5px;font-weight:600}
+.demo-speed{position:absolute;right:9px;bottom:8px;z-index:4;display:inline-flex;align-items:center;gap:4px;padding:3px 6px;border:1px solid rgba(200,255,138,.35);border-radius:999px;background:rgba(7,18,10,.55);color:#e9ffc3;font-size:8.5px;font-weight:700;white-space:nowrap;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+.demo-speed i{width:5px;height:5px;border-radius:50%;background:#bff36b;box-shadow:0 0 0 3px rgba(191,243,107,.16);animation:demoPulse 1.6s ease-in-out infinite}
+.demo-divider{position:absolute;top:0;bottom:0;left:var(--split,72%);z-index:5;width:1px;background:rgba(255,255,255,.92);box-shadow:0 0 0 1px rgba(0,0,0,.25);pointer-events:none;transition:left 1.1s cubic-bezier(.22,.8,.22,1)}
+.demo-handle{position:absolute;top:50%;left:var(--split,72%);z-index:6;display:grid;place-items:center;width:32px;height:32px;border:1.5px solid rgba(255,255,255,.95);border-radius:50%;background:var(--card);color:var(--primary);cursor:ew-resize;box-shadow:0 10px 24px rgba(0,0,0,.3),0 0 0 1px rgba(0,0,0,.18);transform:translate(-50%,-50%);transition:left 1.1s cubic-bezier(.22,.8,.22,1),transform .18s ease,box-shadow .18s ease;-webkit-tap-highlight-color:transparent}
+.demo-handle span{font-size:13.5px;font-weight:800;line-height:1;transform:translateY(-.5px)}
+.demo-handle:focus-visible{outline:2px solid var(--primary);outline-offset:3px}
+.demo-handle:active{transform:translate(-50%,-50%) scale(.94)}
+.demo-stage.dragging .demo-before,.demo-stage.dragging .demo-divider,.demo-stage.dragging .demo-handle{transition:none}
+.demo-legend{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:7px;font-size:10px;font-weight:750}
+.demo-legend span{display:inline-flex;align-items:center;gap:4px}
+.demo-legend i{width:5px;height:5px;border-radius:50%}
+.demo-legend .bad{color:var(--danger)}.demo-legend .bad i{background:var(--danger)}
+.demo-legend .good{color:var(--primary)}.demo-legend .good i{background:var(--primary)}
+.demo-metrics{display:none}
+@keyframes demoPulse{0%,100%{opacity:.55;transform:scale(.85)}50%{opacity:1;transform:scale(1)}}
+
+@media(min-width:760px){
+  .ov-kpis{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .ov-quick-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .demo-metrics{display:grid;gap:7px;margin-top:16px;max-width:300px}
+  .demo-metrics div{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 10px;border:1px solid var(--border);border-radius:9px;background:rgba(127,127,127,.04);font-size:12px;color:var(--text-sec)}
+  .demo-metrics b{font-size:12px;font-weight:700}
+  .demo-metrics .bad{color:var(--danger)}.demo-metrics .good{color:var(--primary)}
+  .demo-card{display:flex;align-items:center;gap:20px}
+  .demo-copy{flex:0 0 31%;min-width:240px}
+  .demo-sub{max-width:340px;margin:0 0 14px}
+  .demo-legend{flex-direction:column;align-items:flex-start;gap:6px;margin-top:0}
+  .demo-stage{flex:1;min-width:0;max-height:340px}
+}
+@media(max-width:640px){
+  .ov-hero{padding:15px 14px;align-items:flex-start}
+  .ov-status{font-size:18px}
+  .ov-hero-meta{font-size:10px}
+  .ov-kpi{padding:12px}
+  .ov-kpi-value strong{font-size:23px}
+  .ov-card{padding:14px 13px}
+  .ov-card-head h2{font-size:14px}
+  .demo-sub{font-size:10.5px}
+  .demo-caption strong{font-size:13px}
+  .demo-error strong{font-size:11.5px}
+}
+@media(prefers-reduced-motion:reduce){
+  .demo-before,.demo-divider,.demo-handle{transition:none}
+  .demo-pill i,.demo-speed i,.ov-dot.loading{animation:none}
+}
+
+</style>
+<script>
+/* ========== CF 普通版 UI 同步脚本 ========== */
+(function(){
+  var OV = { routes: [], heat: null, version: '', role: 'admin', ping: {}, pinging: false, loaded: false };
+  function $(id){ return document.getElementById(id); }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]; }); }
+  function num(n){ n = Number(n) || 0; return n >= 10000 ? (n / 1000).toFixed(1) + 'k' : String(n); }
+  function pingOf(prefix){ return OV.ping[prefix]; }
+  function fetchJson(url, ms){
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, ms || 9000) : null;
+    return fetch(url, ctrl ? { signal: ctrl.signal } : undefined).then(function(r){
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).finally(function(){ if (timer) clearTimeout(timer); });
+  }
+
+  var demoBound = new WeakSet();
+  function bindDemoCompare(stageId, handleId, videoId){
+    var stage = $(stageId), handle = $(handleId), video = $(videoId);
+    if (!stage || !handle || demoBound.has(stage)) return;
+    demoBound.add(stage);
+    var split = 72, dragging = false, autoTimer = null, resumeTimer = null;
+    function clamp(v){ return Math.max(5, Math.min(95, v)); }
+    function setSplit(v){
+      split = clamp(v);
+      stage.style.setProperty('--split', split + '%');
+      handle.setAttribute('aria-valuenow', String(Math.round(split)));
+    }
+    function clearTimers(){
+      if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
+      if (resumeTimer) { clearTimeout(resumeTimer); resumeTimer = null; }
+    }
+    function auto(){
+      if (dragging) return;
+      if (autoTimer) clearTimeout(autoTimer);
+      setSplit(72);
+      autoTimer = setTimeout(function(){
+        if (dragging) return;
+        setSplit(27);
+        autoTimer = setTimeout(auto, 4300);
+      }, 950);
+    }
+    function scheduleResume(){
+      clearTimers();
+      resumeTimer = setTimeout(auto, 2400);
+    }
+    function pointerSplit(e){
+      var r = stage.getBoundingClientRect();
+      return ((e.clientX - r.left) / Math.max(1, r.width)) * 100;
+    }
+    function startDrag(e){
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      dragging = true;
+      clearTimers();
+      stage.classList.add('dragging');
+      setSplit(pointerSplit(e));
+      try { stage.setPointerCapture(e.pointerId); } catch (_) {}
+      try { if (video) video.play().catch(function(){}); } catch (_) {}
+      if (e.cancelable) e.preventDefault();
+    }
+    stage.addEventListener('pointerdown', startDrag, { passive: false });
+    window.addEventListener('pointermove', function(e){
+      if (!dragging) return;
+      setSplit(pointerSplit(e));
+      if (e.cancelable) e.preventDefault();
+    }, { passive: false });
+    function endDrag(){
+      if (!dragging) return;
+      dragging = false;
+      stage.classList.remove('dragging');
+      scheduleResume();
+    }
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    handle.addEventListener('keydown', function(e){
+      var next = split;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next -= 5;
+      else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next += 5;
+      else return;
+      e.preventDefault();
+      clearTimers();
+      setSplit(next);
+      scheduleResume();
+    });
+    if (video) {
+      video.loop = true;
+      video.addEventListener('ended', function(){
+        try { video.currentTime = 0; video.play().catch(function(){}); } catch (_) {}
+      });
+    }
+    setSplit(72);
+    if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      setSplit(50);
+    } else {
+      auto();
+    }
+    try { if (video) video.play().catch(function(){}); } catch (_) {}
+  }
+
+  function setKpi(id, text){ var el = $(id); if (el) el.textContent = text; }
+  function renderOverview(){
+    var nodes = (OV.routes || []).filter(function(r){ return !r.owner; });
+    var total = nodes.length;
+    var pingable = nodes.filter(function(n){ return String(n.target || '').trim(); });
+    var noTarget = nodes.filter(function(n){ return !String(n.target || '').trim(); });
+    var checked = pingable.filter(function(n){ var p = pingOf(n.prefix); return p && !p.pending; });
+    var online = checked.filter(function(n){ return !pingOf(n.prefix).error; }).length;
+    var offline = checked.filter(function(n){ return !!pingOf(n.prefix).error; }).length;
+    var todayPlay = null;
+    if (OV.heat && OV.heat.days && OV.heat.days.length) {
+      var last = OV.heat.days[OV.heat.days.length - 1];
+      todayPlay = (last.hours || []).reduce(function(s, x){ return s + (Number(x) || 0); }, 0);
+    }
+    var todayReq = nodes.reduce(function(s, n){ return s + (Number(n.todayReqs) || 0); }, 0);
+    var alerts = renderAlerts(nodes, offline);
+    setKpi('ovVersion', 'v' + (OV.version || '--'));
+    setKpi('ovTodayPlay', todayPlay == null ? '--' : String(todayPlay));
+    setKpi('ovTodayReq', String(todayReq));
+    setKpi('ovOnline', checked.length ? String(online) : '--');
+    setKpi('ovOnlineTotal', '/ ' + total);
+    setKpi('ovOnlineFoot', !total ? '暂无节点' : (!checked.length ? (noTarget.length ? noTarget.length + ' 个待配置' : '等待测速') : (offline ? offline + ' 个离线' : (noTarget.length ? online + ' 在线 · ' + noTarget.length + ' 待配置' : '全部在线'))));
+    setKpi('ovTodayFoot', todayPlay == null ? '今日 00:00 起' : '今日 00:00 起');
+    setKpi('ovTodayReqFoot', total ? '节点累计' : '暂无节点');
+    setKpi('ovIssue', String(alerts.length));
+    setKpi('ovIssueFoot', alerts.length ? '点击下方处理' : '暂无待处理项');
+    setKpi('ovAlertCount', alerts.length ? alerts.length + ' 项' : '正常');
+    var alertsBox = $('ovAlerts');
+    if (alertsBox) alertsBox.innerHTML = alerts.length ? alerts.map(function(a){
+      return '<div class="ov-alert" onclick="ovGoNodes()"><span class="ov-alert-dot ' + a.level + '"></span><div class="ov-alert-text"><div class="ov-alert-title">' + esc(a.title) + '</div><div class="ov-alert-desc">' + esc(a.desc) + '</div></div><span class="ov-alert-arrow">›</span></div>';
+    }).join('') : '<div class="ov-empty">暂无待处理项，运行正常</div>';
+
+    var list = $('ovNodes');
+    if (list) {
+      if (!nodes.length) {
+        list.innerHTML = '<div class="ov-empty">暂无节点，点上方「添加节点」开始配置</div>';
+      } else {
+        var sorted = nodes.slice().sort(function(a, b){
+          function rank(n){ var p = pingOf(n.prefix); if (p && p.error) return 0; return p ? 2 : 1; }
+          return rank(a) - rank(b);
+        }).slice(0, 5);
+        list.innerHTML = sorted.map(function(n){
+          var p = pingOf(n.prefix);
+          var dot = p ? (p.error ? 'bad' : 'ok') : '';
+          var status = p ? (p.error ? '离线' : (p.pending ? '测速中…' : (p.latency != null ? p.latency + 'ms' : '在线'))) : '测速中…';
+          var icon = n.icon ? '<img src="' + esc(n.icon) + '" alt="">' : (window.I && I.film ? I.film : '');
+          return '<div class="ov-node-row" onclick="ovGoNodes()"><div class="ov-node-ico">' + icon + '</div><div class="ov-node-main"><div class="ov-node-name"><span class="ov-alert-dot ' + dot + '" style="width:6px;height:6px;"></span><span>' + esc(n.remark || n.prefix) + '</span></div><div class="ov-node-meta">/' + esc(n.prefix) + ' · 今日 ' + (Number(n.todayReqs) || 0) + ' 次</div></div><div class="ov-node-stat"><strong>' + status + '</strong><small>' + (Number(n.todayBandwidthRaw) || '') + '</small></div></div>';
+        }).join('');
+      }
+    }
+
+    var trendSum = OV.heat && OV.heat.days ? OV.heat.days.reduce(function(s, d){ return s + (d.hours || []).reduce(function(a, b){ return a + (Number(b) || 0); }, 0); }, 0) : null;
+    setKpi('ovTrendSum', trendSum == null ? '--' : trendSum + ' 次 · 7 天');
+    var hot = nodes.slice().sort(function(a, b){ return (Number(b.todayReqs) || 0) - (Number(a.todayReqs) || 0); })[0];
+    setKpi('ovHot', hot && Number(hot.todayReqs) ? '今日热门：/' + hot.prefix + ' · ' + hot.todayReqs + ' 次' : '今日热门：--');
+
+    var status = '运行正常', dot = 'ok', sub = total + ' 个节点 · 今日 ' + (todayPlay || 0) + ' 次播放';
+    if (!total) { status = '尚未配置节点'; dot = 'warn'; sub = '先添加一个反代节点'; }
+    else if (offline > 0) { status = '有节点异常'; dot = 'bad'; sub = offline + ' 个节点测速失败，建议先处理'; }
+    else if (noTarget.length) { status = '部分节点待配置'; dot = 'warn'; sub = noTarget.length + ' 个节点未配置源站'; }
+    else if (checked.length < pingable.length) { status = '正在检查节点'; dot = 'loading'; sub = '已测速 ' + checked.length + ' / ' + pingable.length + ' 个节点'; }
+    setKpi('ovStatus', status); setKpi('ovSub', sub);
+    var dotEl = $('ovDot'); if (dotEl) dotEl.className = 'ov-dot ' + dot;
+    var quick = $('ovQuick'); if (quick) quick.style.display = OV.role === 'admin' ? '' : 'none';
+    var alertsCard = $('ovAlertsCard'); if (alertsCard) alertsCard.style.display = OV.role === 'admin' ? '' : 'none';
+    drawTrend();
+  }
+
+  function renderAlerts(nodes, offline){
+    var out = [];
+    var noTarget = nodes.filter(function(n){ return !String(n.target || '').trim(); });
+    if (noTarget.length) out.push({ level: 'bad', title: noTarget.length + ' 个节点未配置源站', desc: noTarget.map(function(n){ return n.remark || n.prefix; }).slice(0, 3).join('、') });
+    if (offline) out.push({ level: 'warn', title: offline + ' 个节点测速失败', desc: '源站可能超时，点击进入节点页重试' });
+    var zero = nodes.filter(function(n){ return !(Number(n.todayReqs) || 0); });
+    if (zero.length) out.push({ level: 'info', title: zero.length + ' 个节点今日暂无播放', desc: zero.map(function(n){ return n.remark || n.prefix; }).slice(0, 3).join('、') });
+    return out;
+  }
+
+  function drawTrend(){
+    var c = $('ovTrendChart'); if (!c) return;
+    var days = OV.heat && OV.heat.days ? OV.heat.days : [];
+    var w = c.clientWidth || 320, h = 86, dpr = window.devicePixelRatio || 1;
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+    var ctx = c.getContext('2d'); if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    var vals = days.map(function(d){ return (d.hours || []).reduce(function(s, x){ return s + (Number(x) || 0); }, 0); });
+    if (!vals.length) { ctx.fillStyle = 'rgba(127,127,127,.25)'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('暂无播放数据', w / 2, h / 2); return; }
+    var max = Math.max(1, Math.max.apply(null, vals));
+    var pad = 8, bottom = h - 12;
+    var pts = vals.map(function(v, i){ return { x: pad + (i / Math.max(1, vals.length - 1)) * (w - pad * 2), y: bottom - (v / max) * (h - 26) }; });
+    var primary = getComputedStyle(document.body).getPropertyValue('--primary').trim() || '#6d5bd0';
+    ctx.strokeStyle = primary; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.beginPath(); pts.forEach(function(p, i){ if (i) ctx.lineTo(p.x, p.y); else ctx.moveTo(p.x, p.y); }); ctx.stroke();
+    var fill = ctx.createLinearGradient(0, 0, 0, h);
+    fill.addColorStop(0, primary + '33'); fill.addColorStop(1, primary + '00');
+    ctx.lineTo(pts[pts.length - 1].x, bottom); ctx.lineTo(pts[0].x, bottom); ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+    ctx.fillStyle = primary;
+    pts.forEach(function(p){ ctx.beginPath(); ctx.arc(p.x, p.y, 2.4, 0, Math.PI * 2); ctx.fill(); });
+  }
+
+  function pingOverview(force){
+    if (OV.role !== 'admin') return;
+    var nodes = (OV.routes || []).filter(function(n){ return !n.owner && String(n.target || '').trim(); }).slice(0, 8);
+    if (!nodes.length) return;
+    if (OV.pinging && !force) return;
+    OV.pinging = true;
+    var pending = 0;
+    nodes.forEach(function(n){
+      if (!force && pingOf(n.prefix) && Date.now() - pingOf(n.prefix).ts < 60000) return;
+      pending++;
+      OV.ping[n.prefix] = { pending: true, ts: Date.now() };
+    });
+    if (!pending) { OV.pinging = false; return; }
+    renderOverview();
+    nodes.forEach(function(n){
+      var p = pingOf(n.prefix);
+      if (!p || !p.pending) return;
+      var target = String(n.target || '').split(',')[0].trim();
+      var ctrl = window.AbortController ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function(){ try{ ctrl.abort(); }catch(e){} }, 8000) : null;
+      fetch('/api/ping-node?url=' + encodeURIComponent(target), ctrl ? { signal: ctrl.signal } : undefined)
+        .then(function(r){ return r.json(); })
+        .then(function(d){
+          var ms = d && (d.ms != null ? d.ms : d.latency);
+          if (d && (d.success || ms != null) && Number(ms) >= 0) OV.ping[n.prefix] = { latency: Number(ms), ts: Date.now() };
+          else OV.ping[n.prefix] = { error: (d && (d.error || d.msg)) || '离线', ts: Date.now() };
+        })
+        .catch(function(e){ OV.ping[n.prefix] = { error: e && e.name === 'AbortError' ? '超时' : '请求失败', ts: Date.now() }; })
+        .finally(function(){ if (timer) clearTimeout(timer); pending--; if (pending <= 0) { OV.pinging = false; } renderOverview(); });
+    });
+  }
+
+  function loadOverview(){
+    var p1 = fetchJson('/api/routes', 9000).catch(function(){ return null; });
+    var p2 = fetchJson('/api/heatmap', 9000).catch(function(){ return null; });
+    var p3 = fetchJson('/api/version', 5000).catch(function(){ return null; });
+    var p4 = fetchJson('/api/me', 5000).catch(function(){ return null; });
+    Promise.all([p1, p2, p3, p4]).then(function(res){
+      var routes = res[0], heat = res[1], ver = res[2], me = res[3];
+      if (Array.isArray(routes)) OV.routes = routes;
+      else if (routes && Array.isArray(routes.routes)) OV.routes = routes.routes;
+      else OV.routes = [];
+      if (heat && heat.ok) OV.heat = heat;
+      if (ver && ver.version) OV.version = ver.version;
+      if (me && me.role) OV.role = me.role;
+      OV.loaded = true;
+      renderOverview();
+      pingOverview(false);
+    }).catch(function(e){
+      setKpi('ovStatus', '总览读取失败'); setKpi('ovSub', e.message || '请刷新重试');
+      var d = $('ovDot'); if (d) d.className = 'ov-dot bad';
+    });
+  }
+
+  function ovGoNodes(){
+    var btn = document.querySelector('.ds-dock-item');
+    if (btn && typeof window.switchDsView === 'function') window.switchDsView('nodes', btn);
+  }
+  function ovPingAll(){
+    if (OV.role !== 'admin') { if (typeof showToast === 'function') showToast('仅管理员可操作'); return; }
+    OV.ping = {};
+    if (typeof showToast === 'function') showToast('正在重新测速…');
+    loadOverview();
+  }
+  window.ovGoNodes = ovGoNodes;
+  window.ovPingAll = ovPingAll;
+
+  function init(){
+    var anchor = $('view-nodes');
+    if (!anchor || $('view-overview')) return;
+    var tpl = $('ovTpl');
+    if (tpl) anchor.parentNode.insertBefore(tpl.content.cloneNode(true), anchor);
+
+    // 总览入口已放到底部 Dock 的第二个按钮，不再占用顶栏标题或 RTT 胶囊。
+
+    bindDemoCompare('ovDemoStage', 'ovDemoHandle', 'ovDemoVideo');
+    var _switch = window.switchDsView;
+    if (typeof _switch === 'function') {
+      window.switchDsView = function(viewId, b){ _switch(viewId, b); if (viewId === 'overview') loadOverview(); };
+    }
+    loadOverview();
+    setInterval(function(){
+      var v = $('view-overview');
+      if (v && v.classList.contains('active') && !document.hidden) loadOverview();
+    }, 60000);
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+  window.addEventListener('resize', function(){ if (OV.loaded) drawTrend(); });
+})();
+
+</script>
+<!-- NODE_SAVE_GLOW_END -->
 `;
 
 // ==========================================
 // 2. 后端 Worker 主逻辑处理区 (核心故障转移 + TG Bot播报 + 智能流量拉取)
 // ==========================================
 
+// ============ 极简部署：CF 参数优先读 Worker 环境变量，其次读面板 D1 ============
+// 仅 CF_ZONE_ID / CF_DOMAIN / CF_ACCOUNT_ID / CF_WORKER_NAME 支持面板兜底；
+// ADMIN_TOKEN / CF_API_TOKEN 固定只读 Worker 变量，不会保存进 D1。
+const RUNTIME_CONFIG_APP_KEY = 'runtime_settings_v1';
+const RUNTIME_CONFIG_FIELDS = {
+    cfZoneId: { envKey: 'CF_ZONE_ID', label: 'Zone ID', placeholder: '32 位十六进制 Zone ID' },
+    cfDomain: { envKey: 'CF_DOMAIN', label: 'Emby 反代域名', placeholder: 'emby.example.com' },
+    cfAccountId: { envKey: 'CF_ACCOUNT_ID', label: 'Account ID', placeholder: '32 位十六进制 Account ID' },
+    cfWorkerName: { envKey: 'CF_WORKER_NAME', label: 'Worker 名称', placeholder: 'Worker 项目名' }
+};
+const RUNTIME_CONFIG_KEYS = Object.keys(RUNTIME_CONFIG_FIELDS);
+const RUNTIME_CONFIG_TTL_MS = 15000;
+let __runtimeConfigCache = { db: null, raw: {}, at: 0 };
+const __RUNTIME_CONFIG_META = new WeakMap();
+const __RUNTIME_RAW_ENV = new WeakMap();
+
+function runtimeConfigEnvVal(env, envKey) {
+    if (!env) return '';
+    const v = env[envKey];
+    return v === undefined || v === null ? '' : String(v).trim();
+}
+function clearRuntimeConfigCache() {
+    __runtimeConfigCache = { db: null, raw: {}, at: 0 };
+}
+async function getRuntimePanelRaw(env, opts) {
+    if (!env || !env.DB) return {};
+    const now = Date.now();
+    if (!(opts && opts.fresh) && __runtimeConfigCache.db === env.DB && now - __runtimeConfigCache.at < RUNTIME_CONFIG_TTL_MS) {
+        return __runtimeConfigCache.raw;
+    }
+    let raw = {};
+    try {
+        const row = await env.DB.prepare('SELECT value FROM app_config WHERE key = ?').bind(RUNTIME_CONFIG_APP_KEY).first();
+        if (row && row.value) {
+            const parsed = JSON.parse(row.value);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) raw = parsed;
+        }
+    } catch (e) {}
+    __runtimeConfigCache = { db: env.DB, raw, at: now };
+    return raw;
+}
+function validateRuntimeField(key, value) {
+    const v = String(value == null ? '' : value).trim();
+    if (!v) return { ok: true, value: '' };
+    if (key === 'cfZoneId' || key === 'cfAccountId') {
+        if (!/^[a-f0-9]{32}$/i.test(v)) return { ok: false, error: RUNTIME_CONFIG_FIELDS[key].envKey + ' 需为 32 位十六进制字符' };
+        return { ok: true, value: v };
+    }
+    if (key === 'cfDomain') {
+        const host = normalizeCFDomain(v);
+        if (!host) return { ok: false, error: 'CF_DOMAIN 需为有效域名（例如 emby.example.com）' };
+        return { ok: true, value: host };
+    }
+    if (key === 'cfWorkerName') {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(v)) return { ok: false, error: 'CF_WORKER_NAME 格式不正确' };
+        return { ok: true, value: v };
+    }
+    return { ok: true, value: v };
+}
+async function getRuntimeConfigMeta(env, opts) {
+    const raw = await getRuntimePanelRaw(env, opts);
+    const meta = {};
+    for (const key of RUNTIME_CONFIG_KEYS) {
+        const envVal = runtimeConfigEnvVal(env, RUNTIME_CONFIG_FIELDS[key].envKey);
+        const panelVal = raw[key] == null ? '' : String(raw[key]).trim();
+        if (envVal) meta[key] = { value: envVal, source: 'env', locked: true };
+        else if (panelVal) meta[key] = { value: panelVal, source: 'panel', locked: false };
+        else meta[key] = { value: '', source: 'default', locked: false };
+    }
+    return meta;
+}
+async function resolveRuntimeEnv(env) {
+    if (!env || !env.DB) return env;
+    let meta;
+    try { meta = await getRuntimeConfigMeta(env); } catch (e) { return env; }
+    let resolved;
+    try { resolved = Object.create(env); } catch (e) { return env; }
+    let changed = false;
+    for (const key of RUNTIME_CONFIG_KEYS) {
+        const envKey = RUNTIME_CONFIG_FIELDS[key].envKey;
+        if (meta[key].source === 'panel' && meta[key].value) {
+            try {
+                // 非枚举覆盖：for...in env 备份/重部署绑定变量时，不会把面板值写回 Worker 环境变量
+                Object.defineProperty(resolved, envKey, { value: meta[key].value, enumerable: false, configurable: true, writable: true });
+                changed = true;
+            } catch (e) {}
+        }
+    }
+    const outEnv = changed ? resolved : env;
+    try {
+        __RUNTIME_CONFIG_META.set(outEnv, meta);
+        __RUNTIME_RAW_ENV.set(outEnv, env);
+    } catch (e) {}
+    return outEnv;
+}
+function runtimeConfigMetaOf(env) {
+    try { return (env && __RUNTIME_CONFIG_META.get(env)) || null; } catch (e) { return null; }
+}
+function runtimeRawEnvOf(env) {
+    try {
+        const raw = env && __RUNTIME_RAW_ENV.get(env);
+        if (raw) return raw;
+    } catch (e) {}
+    return env;
+}
+
+async function cfApiRequest(url, token, method, body) {
+    const headers = { 'Authorization': 'Bearer ' + token };
+    const init = { method: method || 'GET', headers };
+    if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
+    }
+    try {
+        const res = await fetch(url, init);
+        let data = null;
+        try { data = await res.json(); } catch (e) {}
+        return { ok: res.ok, status: res.status, data };
+    } catch (e) {
+        return { ok: false, status: 0, data: null, error: (e && e.message) || String(e) };
+    }
+}
+function cfApiErrorText(r, fallback) {
+    if (r && r.error) return r.error;
+    const errs = r && r.data && Array.isArray(r.data.errors) ? r.data.errors : [];
+    if (errs.length && errs[0] && errs[0].message) return errs[0].message;
+    return fallback || ('HTTP ' + ((r && r.status) || 0));
+}
+function cfApiIsPermission(r) {
+    if (!r) return false;
+    if (r.status === 401 || r.status === 403) return true;
+    const errs = r.data && Array.isArray(r.data.errors) ? r.data.errors : [];
+    return errs.some(e => [10000, 9109].includes(Number(e && e.code)) || /auth|permission|not authorized|forbidden|invalid api token|no permission/i.test(String((e && e.message) || '')));
+}
+async function getCFTokenState(token) {
+    if (!token) return { state: 'missing_var', detail: '未配置 Worker 变量 CF_API_TOKEN' };
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/user/tokens/verify', token);
+    if (r.ok && r.data && r.data.success && r.data.result && String(r.data.result.status || '').toLowerCase() === 'active') {
+        return { state: 'ok', detail: 'CF_API_TOKEN 有效' };
+    }
+    if (cfApiIsPermission(r)) return { state: 'permission', detail: 'Token 无效或权限不足：' + cfApiErrorText(r) };
+    return { state: 'error', detail: 'Cloudflare Token 校验失败：' + cfApiErrorText(r) };
+}
+async function checkCFZoneAnalytics(token, zoneId) {
+    const end = new Date();
+    const start = new Date(end.getTime() - 3600000);
+    const query = `query { viewer { zones(filter: {zoneTag: "${zoneId}"}) { httpRequestsAdaptiveGroups(limit: 1, filter: {datetime_geq: "${start.toISOString()}", datetime_leq: "${end.toISOString()}"}) { count } } } }`;
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/graphql', token, 'POST', { query });
+    if (!r.ok) {
+        if (cfApiIsPermission(r)) return { state: 'permission', detail: '缺少 Analytics:Read 权限：' + cfApiErrorText(r) };
+        return { state: 'error', detail: '统计接口异常：' + cfApiErrorText(r) };
+    }
+    const errs = (r.data && r.data.errors) || [];
+    if (errs.length) {
+        const msg = errs.map(e => (e && e.message) || '').join('；');
+        if (/auth|permission|not authorized|forbidden|invalid api token|no permission/i.test(msg) || errs.some(e => [10000, 9109].includes(Number(e && e.code)))) {
+            return { state: 'permission', detail: '缺少 Analytics:Read 权限：' + msg };
+        }
+        return { state: 'error', detail: 'Analytics 查询失败：' + msg };
+    }
+    const zones = r.data && r.data.data && r.data.data.viewer && r.data.data.viewer.zones;
+    if (!Array.isArray(zones) || !zones.length) return { state: 'error', detail: 'Zone ID 不存在或该 Token 无权访问此 Zone' };
+    return { state: 'ok', detail: 'Zone 统计读取正常' };
+}
+async function checkCFDnsRead(token, zoneId) {
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/zones/' + encodeURIComponent(zoneId) + '/dns_records?per_page=1', token);
+    if (r.ok) return { state: 'ok', detail: 'DNS 记录读取正常' };
+    if (cfApiIsPermission(r)) return { state: 'permission', detail: '缺少 DNS:Edit 权限：' + cfApiErrorText(r) };
+    if (r.status === 404) return { state: 'error', detail: 'Zone 不存在：' + cfApiErrorText(r) };
+    return { state: 'error', detail: 'DNS 接口异常：' + cfApiErrorText(r) };
+}
+async function checkCFWorkerRead(token, accountId, workerName) {
+    const r = await cfApiRequest('https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(accountId) + '/workers/scripts/' + encodeURIComponent(workerName), token);
+    if (r.ok) return { state: 'ok', detail: 'Worker 脚本读取正常' };
+    if (cfApiIsPermission(r)) return { state: 'permission', detail: '缺少 Workers Scripts:Edit 权限：' + cfApiErrorText(r) };
+    if (r.status === 404) return { state: 'error', detail: 'Account ID 或 Worker 名称不存在：' + cfApiErrorText(r) };
+    return { state: 'error', detail: 'Workers 接口异常：' + cfApiErrorText(r) };
+}
+async function buildRuntimeCapabilities(env, meta) {
+    meta = meta || await getRuntimeConfigMeta(env);
+    const fieldVal = key => (meta && meta[key] && meta[key].value) || '';
+    const token = runtimeConfigEnvVal(env, 'CF_API_TOKEN');
+    const adminToken = runtimeConfigEnvVal(env, 'ADMIN_TOKEN');
+    const dbBound = !!(env && env.DB);
+    const zoneId = fieldVal('cfZoneId');
+    const domain = fieldVal('cfDomain');
+    const accountId = fieldVal('cfAccountId');
+    const workerName = fieldVal('cfWorkerName');
+    const LABELS = { ok: '可用', unconfigured: '未配置', missing_var: '缺变量', permission: '权限不足', error: '异常', pending: '待操作校验' };
+    const features = [];
+    const add = (id, name, status, summary, needs, missing, fix) => {
+        features.push({ id, name, status, statusLabel: LABELS[status] || status, summary: summary || '', needs: needs || [], missing: missing || [], fix: fix || null });
+    };
+    const workerFix = envKey => ({ type: 'worker', envKey: envKey, label: '需 Worker 变量' });
+    const runtimeFix = (field, label) => ({ type: 'runtime', field: field, label: label || '去设置' });
+    const notifyFix = (field, label) => ({ type: 'notify', field: field || '', label: label || '去通知设置' });
+
+    add('reverse_proxy', '基础反向代理', dbBound ? 'ok' : 'missing_var',
+        dbBound ? 'D1 已绑定，节点反代可用（未配置 CF 变量也可正常使用）' : '缺少 D1 绑定：请在 Worker 设置里添加名为 DB 的 D1 数据库',
+        ['DB（D1 绑定）'], dbBound ? [] : ['DB'], dbBound ? null : workerFix('DB'));
+
+    add('admin_auth', '管理员登录', adminToken ? 'ok' : 'missing_var',
+        adminToken ? 'Worker 变量 ADMIN_TOKEN 已配置' : '缺少 ADMIN_TOKEN：请在 Worker 变量中配置管理密码（固定只读，不在面板保存）',
+        ['ADMIN_TOKEN（Worker 变量）'], adminToken ? [] : ['ADMIN_TOKEN'], adminToken ? null : workerFix('ADMIN_TOKEN'));
+
+    const tokenState = await getCFTokenState(token);
+    add('cf_token', 'Cloudflare API Token', tokenState.state,
+        tokenState.state === 'ok' ? 'Token 校验通过，可用于以下 CF 功能权限检测' : tokenState.detail + '（请在 Worker 变量设置 CF_API_TOKEN，固定只读）',
+        ['CF_API_TOKEN（Worker 变量）'], token ? [] : ['CF_API_TOKEN'], tokenState.state === 'ok' ? null : workerFix('CF_API_TOKEN'));
+
+    let zoneCheck = null;
+    const ensureZoneCheck = async () => {
+        if (!zoneCheck) zoneCheck = await checkCFZoneAnalytics(token, zoneId);
+        return zoneCheck;
+    };
+
+    // 流量统计（全站）
+    if (!token) add('cf_analytics', '流量统计（全站）', 'missing_var', '需要 Worker 变量 CF_API_TOKEN 和 CF_ZONE_ID', ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], ['CF_API_TOKEN'], workerFix('CF_API_TOKEN'));
+    else if (tokenState.state !== 'ok') add('cf_analytics', '流量统计（全站）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], [], workerFix('CF_API_TOKEN'));
+    else if (!zoneId) add('cf_analytics', '流量统计（全站）', 'missing_var', '未配置 Zone ID：可在面板设置，也可在 Worker 变量设置 CF_ZONE_ID', ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], ['CF_ZONE_ID'], runtimeFix('cfZoneId', '去设置 Zone ID'));
+    else {
+        const zc = await ensureZoneCheck();
+        add('cf_analytics', '流量统计（全站）', zc.state, zc.state === 'ok' ? 'Zone 统计接口读取正常，全站请求数/带宽统计可用' : zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Analytics:Read'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : (zc.state === 'error' ? runtimeFix('cfZoneId', '检查 Zone ID') : null));
+    }
+
+    // Emby 域名流量（TG 日报）
+    if (!token) add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'missing_var', '需要 CF_API_TOKEN、CF_ZONE_ID 和 CF_DOMAIN', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], ['CF_API_TOKEN'], workerFix('CF_API_TOKEN'));
+    else if (tokenState.state !== 'ok') add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], [], workerFix('CF_API_TOKEN'));
+    else if (!zoneId) add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'missing_var', '缺少 CF_ZONE_ID', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], ['CF_ZONE_ID'], runtimeFix('cfZoneId', '去设置 Zone ID'));
+    else {
+        const zc = await ensureZoneCheck();
+        if (zc.state !== 'ok') add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', zc.state, zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+        else if (!domain) add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'unconfigured', '尚未配置 CF_DOMAIN，无法按 Emby 域名精确统计流量；请在面板填写反代域名', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], ['CF_DOMAIN'], runtimeFix('cfDomain', '去设置域名'));
+        else add('cf_domain_traffic', 'Emby 域名流量（TG 日报）', 'ok', '已配置 Emby 域名 ' + domain + '，可按域名统计流量', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'Analytics:Read'], [], null);
+    }
+
+    // DNS 管理
+    {
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!zoneId) miss.push('CF_ZONE_ID');
+        if (!domain) miss.push('CF_DOMAIN');
+        if (miss.length) {
+            const fix = !token ? workerFix('CF_API_TOKEN') : (!zoneId ? runtimeFix('cfZoneId', '去设置 Zone ID') : runtimeFix('cfDomain', '去设置域名'));
+            add('cf_dns', 'DNS 管理（查看/修改记录）', 'missing_var', '缺少：' + miss.join('、') + '；Zone ID/域名可在面板设置，CF_API_TOKEN 需在 Worker 变量设置', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], miss, fix);
+        } else if (tokenState.state !== 'ok') add('cf_dns', 'DNS 管理（查看/修改记录）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], [], workerFix('CF_API_TOKEN'));
+        else {
+            const zc = await ensureZoneCheck();
+            if (zc.state !== 'ok') add('cf_dns', 'DNS 管理（查看/修改记录）', zc.state, zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+            else {
+                const dc = await checkCFDnsRead(token, zoneId);
+                add('cf_dns', 'DNS 管理（查看/修改记录）', dc.state, dc.state === 'ok' ? 'DNS 记录读取正常；修改记录时由 Cloudflare 校验 DNS:Edit 写权限' : dc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'DNS:Edit'], [], dc.state === 'permission' ? workerFix('CF_API_TOKEN') : null);
+            }
+        }
+    }
+
+    // 缓存清理（写操作只检查前置条件，检测不执行清理）
+    {
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!zoneId) miss.push('CF_ZONE_ID');
+        if (miss.length) add('cf_cache_purge', '缓存清理（Purge Cache）', 'missing_var', '缺少：' + miss.join('、'), ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], miss, !token ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '去设置 Zone ID'));
+        else if (tokenState.state !== 'ok') add('cf_cache_purge', '缓存清理（Purge Cache）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], [], workerFix('CF_API_TOKEN'));
+        else {
+            const zc = await ensureZoneCheck();
+            if (zc.state !== 'ok') add('cf_cache_purge', '缓存清理（Purge Cache）', zc.state, zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+            else add('cf_cache_purge', '缓存清理（Purge Cache）', 'pending', '基础条件齐全；检测只做只读检查，不会执行清理，实际清理时由 Cloudflare 校验 Cache Purge 权限', ['CF_API_TOKEN', 'CF_ZONE_ID', 'Cache Purge:Purge'], [], null);
+        }
+    }
+
+    // Smart Placement / 回边缘
+    {
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!accountId) miss.push('CF_ACCOUNT_ID');
+        if (!workerName) miss.push('CF_WORKER_NAME');
+        if (miss.length) {
+            const fix = !token ? workerFix('CF_API_TOKEN') : (!accountId ? runtimeFix('cfAccountId', '去设置 Account ID') : runtimeFix('cfWorkerName', '去设置 Worker 名称'));
+            add('cf_placement', '区域调度 / 回边缘（Smart Placement）', 'missing_var', '缺少：' + miss.join('、') + '；Account ID/Worker 名称可在面板设置', ['CF_API_TOKEN', 'CF_ACCOUNT_ID', 'CF_WORKER_NAME', 'Workers Scripts:Edit'], miss, fix);
+        } else if (tokenState.state !== 'ok') add('cf_placement', '区域调度 / 回边缘（Smart Placement）', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ACCOUNT_ID', 'CF_WORKER_NAME', 'Workers Scripts:Edit'], [], workerFix('CF_API_TOKEN'));
+        else {
+            const wc = await checkCFWorkerRead(token, accountId, workerName);
+            add('cf_placement', '区域调度 / 回边缘（Smart Placement）', wc.state, wc.state === 'ok' ? 'Worker 脚本读取正常；修改 placement 时由 Cloudflare 校验 Workers Scripts:Edit 写权限' : wc.detail, ['CF_API_TOKEN', 'CF_ACCOUNT_ID', 'CF_WORKER_NAME', 'Workers Scripts:Edit'], [], wc.state === 'permission' ? workerFix('CF_API_TOKEN') : null);
+        }
+    }
+
+    // 保号通知 / 新版本通知（已有面板配置，面板保持可编辑，不因环境变量锁死）
+    const notify = await getNotifyCfg(env);
+    if (notify.barkNotify !== false && String(notify.barkKey || '').trim()) {
+        add('notify_bark', '保号通知 · Bark', 'ok', 'Bark Key 已配置，可用于保号提醒/新版本通知', ['面板「保号通知」→ Bark Key'], [], null);
+    } else {
+        add('notify_bark', '保号通知 · Bark', 'unconfigured', '未配置 Bark Key 或未勾选 Bark；可在面板「保号通知」按需设置', ['面板「保号通知」→ Bark Key'], ['Bark Key'], notifyFix('barkKey'));
+    }
+    if (notify.tgNotify !== false && String(notify.tgToken || '').trim() && String(notify.tgChatId || '').trim()) {
+        add('notify_tg', '保号通知 · Telegram', 'ok', 'Telegram Bot Token 与 Chat ID 已配置（面板配置优先，也可沿用 Worker 变量兜底）', ['面板「保号通知」→ TG Bot Token + Chat ID'], [], null);
+    } else {
+        add('notify_tg', '保号通知 · Telegram', 'unconfigured', '未配置 Telegram Bot Token/Chat ID 或未勾选 Telegram；可在面板「保号通知」设置', ['面板「保号通知」→ TG Bot Token + Chat ID'], ['TG Bot Token', 'TG Chat ID'], notifyFix('tgToken'));
+    }
+    if (notify.serverChanNotify === true && String(notify.serverChanKey || '').trim()) {
+        add('notify_serverchan', '保号通知 · Server酱', 'ok', 'Server酱 SendKey 已配置', ['面板「保号通知」→ Server酱 SendKey'], [], null);
+    } else {
+        add('notify_serverchan', '保号通知 · Server酱', 'unconfigured', '未配置 Server酱 SendKey 或未勾选 Server酱；可在面板「保号通知」设置', ['面板「保号通知」→ Server酱 SendKey'], ['Server酱 SendKey'], notifyFix('serverChanKey'));
+    }
+    if (notify.dingTalkNotify === true && String(notify.dingTalkWebhook || '').trim()) {
+        add('notify_dingtalk', '保号通知 · 钉钉', 'ok', '钉钉 Webhook 已配置', ['面板「保号通知」→ 钉钉 Webhook'], [], null);
+    } else {
+        add('notify_dingtalk', '保号通知 · 钉钉', 'unconfigured', '未配置钉钉 Webhook 或未勾选钉钉；可在面板「保号通知」设置', ['面板「保号通知」→ 钉钉 Webhook'], ['钉钉 Webhook'], notifyFix('dingTalkWebhook'));
+    }
+    const tgGroup = await getTgGroupCfg(env);
+    if (tgGroup.enabled === true && String(tgGroup.botToken || '').trim() && String(tgGroup.chatId || '').trim()) {
+        add('tg_group_daily', 'TG 群机器人日报', 'ok', '独立群 Bot Token 与群 Chat ID 已配置', ['面板「TG 群机器人日报」→ Bot Token + 群 Chat ID'], [], null);
+    } else {
+        add('tg_group_daily', 'TG 群机器人日报', 'unconfigured', '未启用或缺少群 Bot Token / 群 Chat ID；可在面板「TG 群机器人日报」设置', ['面板「TG 群机器人日报」→ Bot Token + 群 Chat ID'], ['群 Bot Token', '群 Chat ID'], { type: 'tggroup', field: 'tgGroupBotToken', label: '去日报设置' });
+    }
+
+    // 每日 TG 统计：需要 CF 域名流量 + Telegram 发信配置
+    {
+        const statsToken = runtimeConfigEnvVal(env, 'TG_BOT_TOKEN') || String(notify.tgToken || '').trim();
+        const statsChat = runtimeConfigEnvVal(env, 'TG_CHAT_ID') || String(notify.tgChatId || '').trim();
+        const miss = [];
+        if (!token) miss.push('CF_API_TOKEN');
+        if (!zoneId) miss.push('CF_ZONE_ID');
+        if (!domain) miss.push('CF_DOMAIN');
+        if (!statsToken) miss.push('TG_BOT_TOKEN');
+        if (!statsChat) miss.push('TG_CHAT_ID');
+        if (miss.length) {
+            const fix = !statsToken || !statsChat ? notifyFix('tgToken', '去配置 TG') : (!token ? workerFix('CF_API_TOKEN') : (!zoneId ? runtimeFix('cfZoneId', '去设置 Zone ID') : runtimeFix('cfDomain', '去设置域名')));
+            add('tg_daily_stats', '每日 TG 统计推送', 'unconfigured', '缺少：' + miss.join('、') + '；CF 参数可在面板补充，TG 可在 Worker 变量或「保号通知」配置', ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'TG_BOT_TOKEN', 'TG_CHAT_ID'], miss, fix);
+        } else if (tokenState.state !== 'ok') {
+            add('tg_daily_stats', '每日 TG 统计推送', tokenState.state, tokenState.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'TG_BOT_TOKEN', 'TG_CHAT_ID'], [], workerFix('CF_API_TOKEN'));
+        } else {
+            const zc = await ensureZoneCheck();
+            add('tg_daily_stats', '每日 TG 统计推送', zc.state, zc.state === 'ok' ? 'CF 流量统计与 Telegram 通知均已配置，可由 Cron 触发每日统计' : zc.detail, ['CF_API_TOKEN', 'CF_ZONE_ID', 'CF_DOMAIN', 'TG_BOT_TOKEN', 'TG_CHAT_ID'], [], zc.state === 'permission' ? workerFix('CF_API_TOKEN') : runtimeFix('cfZoneId', '检查 Zone ID'));
+        }
+    }
+    return features;
+}
+async function discoverRuntimeConfigCandidates(env, meta, hostname) {
+    const token = runtimeConfigEnvVal(env, 'CF_API_TOKEN');
+    if (!token) return { success: false, error: '请先在 Worker 变量中配置 CF_API_TOKEN' };
+    const tokenState = await getCFTokenState(token);
+    if (tokenState.state !== 'ok') return { success: false, error: tokenState.detail };
+    const notes = [];
+    const h = String(hostname || '').trim().toLowerCase().replace(/:\d+$/, '');
+    const isWorkersDev = /\.workers\.dev$/i.test(h);
+    let zones = [];
+    const zr = await cfApiRequest('https://api.cloudflare.com/client/v4/zones?per_page=50', token);
+    if (zr.ok && zr.data && zr.data.success && Array.isArray(zr.data.result)) zones = zr.data.result;
+    else if (zr.status === 401 || zr.status === 403 || cfApiIsPermission(zr)) notes.push('当前 CF_API_TOKEN 无 Zone 列表读取权限（需 Zone:Read），无法自动发现 Zone ID，可手动填写或换高权限 Token');
+    else notes.push('读取 Zone 列表失败：' + cfApiErrorText(zr));
+    let pickZone = null;
+    if (h && !isWorkersDev) {
+        for (const z of zones) {
+            const zn = String((z && z.name) || '').toLowerCase();
+            if (zn && (h === zn || h.endsWith('.' + zn)) && (!pickZone || zn.length > String(pickZone.name || '').length)) pickZone = z;
+        }
+    }
+    if (!pickZone && zones.length === 1) pickZone = zones[0];
+    const discovered = {};
+    if (pickZone && pickZone.id) {
+        discovered.cfZoneId = String(pickZone.id);
+        if (h && !isWorkersDev) {
+            const zn = String(pickZone.name || '').toLowerCase();
+            if (zn && (h === zn || h.endsWith('.' + zn))) discovered.cfDomain = h;
+        }
+    } else if (zones.length > 1) {
+        notes.push('检测到多个 Zone，无法确定当前站点属于哪个，请手动填写 Zone ID');
+    }
+
+    let accounts = [];
+    const ar = await cfApiRequest('https://api.cloudflare.com/client/v4/accounts?per_page=50', token);
+    if (ar.ok && ar.data && ar.data.success && Array.isArray(ar.data.result)) accounts = ar.data.result;
+    else if (ar.status === 401 || ar.status === 403 || cfApiIsPermission(ar)) notes.push('当前 CF_API_TOKEN 无 Account 列表读取权限，无法自动发现 Account ID，可手动填写或换高权限 Token');
+    else notes.push('读取 Account 列表失败：' + cfApiErrorText(ar));
+    let pickAccount = accounts.length === 1 ? accounts[0] : (accounts.length ? accounts[0] : null);
+    if (accounts.length > 1) notes.push('检测到多个 Cloudflare 账号，已取第一个账号，若不属于当前 Worker 请手动修改');
+    if (pickAccount && pickAccount.id) discovered.cfAccountId = String(pickAccount.id);
+
+    let guessedWorker = '';
+    if (h) {
+        const wm = h.match(/^([a-z0-9-]+)\.[a-z0-9-]+\.workers\.dev$/i);
+        if (wm) guessedWorker = wm[1];
+    }
+    if (!guessedWorker && pickAccount && pickAccount.id && discovered.cfZoneId && h) {
+        const rr = await cfApiRequest('https://api.cloudflare.com/client/v4/zones/' + encodeURIComponent(discovered.cfZoneId) + '/workers/routes', token);
+        if (rr.ok && rr.data && rr.data.success && Array.isArray(rr.data.result)) {
+            for (const rt of rr.data.result) {
+                const pat = String((rt && rt.pattern) || '').toLowerCase();
+                const script = String((rt && rt.script) || '').trim();
+                if (!script || !pat) continue;
+                if (pat === h || pat === h + '/*' || pat.indexOf(h + '/') === 0 || pat === '*' + h + '/*') { guessedWorker = script; break; }
+            }
+        }
+    }
+    if (!guessedWorker && pickAccount && pickAccount.id) {
+        const sr = await cfApiRequest('https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(pickAccount.id) + '/workers/scripts', token);
+        if (sr.ok && sr.data && sr.data.success && Array.isArray(sr.data.result)) {
+            if (sr.data.result.length === 1 && sr.data.result[0] && sr.data.result[0].id) guessedWorker = String(sr.data.result[0].id);
+            else if (sr.data.result.length > 1) notes.push('检测到多个 Worker，无法确定当前 Worker 名称，请手动填写 CF_WORKER_NAME');
+        }
+    }
+    if (guessedWorker) discovered.cfWorkerName = guessedWorker;
+    else if (!discovered.cfWorkerName) notes.push('未能自动确定 Worker 名称，请手动填写 CF_WORKER_NAME');
+    if (!discovered.cfDomain) notes.push('未能自动确定 Emby 反代域名，请手动填写 CF_DOMAIN');
+    const locked = {};
+    for (const key of RUNTIME_CONFIG_KEYS) locked[key] = !!(meta && meta[key] && meta[key].locked);
+    return { success: true, discovered, notes, locked };
+}
+
 // 用于向 Cloudflare 获取对应时间段的总流量 (支持北京时间今日、近7天、近30天)
+// Emby 反代域名流量：按 CF_DOMAIN 的 Host 过滤，统计整个 Zone 会混入同主域其他子域
+function normalizeCFDomain(raw) {
+    let host = String(raw || '').trim().toLowerCase();
+    host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split('/')[0].split('?')[0];
+    host = host.replace(/:\d+$/, '').replace(/^\*\./, '');
+    if (!/^[a-z0-9.-]+$/.test(host) || !host.includes('.')) return '';
+    return host;
+}
+
+async function getCFEmbyTraffic(env, type) {
+    if (!env.CF_API_TOKEN || !env.CF_ZONE_ID) return '暂不可用';
+    const host = normalizeCFDomain(env.CF_DOMAIN);
+    if (!host) return '暂不可用';
+    try {
+        const end = new Date();
+        let start;
+        if (type === 'today') {
+            // 今日：按北京时间（UTC+8）零点切分
+            const bjStart = new Date(end.getTime() + 8 * 3600000);
+            bjStart.setUTCHours(0, 0, 0, 0);
+            start = new Date(bjStart.getTime() - 8 * 3600000);
+        } else {
+            // 近 7/30 天：滚动窗口，不按自然日截断
+            const days = Number(type);
+            if (!Number.isFinite(days) || days <= 0) return '暂不可用';
+            start = new Date(end.getTime() - days * 24 * 3600000);
+        }
+
+        const headers = { 'Authorization': `Bearer ${env.CF_API_TOKEN}`, 'Content-Type': 'application/json' };
+        const hosts = [host, host + ':443'];
+        const queryHost = async (requestHost) => {
+            const graphqlQuery = {
+                query: `query {
+                  viewer {
+                    zones(filter: {zoneTag: "${env.CF_ZONE_ID}"}) {
+                      httpRequestsAdaptiveGroups(
+                        limit: 1,
+                        filter: {
+                          clientRequestHTTPHost: "${requestHost}",
+                          datetime_geq: "${start.toISOString()}",
+                          datetime_leq: "${end.toISOString()}"
+                        }
+                      ) {
+                        sum { edgeResponseBytes }
+                      }
+                    }
+                  }
+                }`
+            };
+            const cfRes = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+                method: 'POST', headers, body: JSON.stringify(graphqlQuery)
+            });
+            if (!cfRes.ok) return null;
+            const cfData = await cfRes.json();
+            if (cfData.errors && cfData.errors.length) return null;
+            const groups = cfData?.data?.viewer?.zones?.[0]?.httpRequestsAdaptiveGroups;
+            if (!Array.isArray(groups)) return null;
+            return groups.reduce((sum, g) => sum + (Number(g?.sum?.edgeResponseBytes) || 0), 0);
+        };
+
+        // CF 的 clientRequestHTTPHost 可能带 :443，两路同时查再相加
+        const [bareBytes, portBytes] = await Promise.all(hosts.map(queryHost));
+        if (bareBytes === null || portBytes === null) return '暂不可用';
+
+        const totalBytes = bareBytes + portBytes;
+        if (totalBytes === 0) return '0 B';
+        if (totalBytes >= 1099511627776) return (totalBytes / 1099511627776).toFixed(2) + ' TB';
+        if (totalBytes >= 1073741824) return (totalBytes / 1073741824).toFixed(2) + ' GB';
+        if (totalBytes >= 1048576) return (totalBytes / 1048576).toFixed(2) + ' MB';
+        if (totalBytes >= 1024) return (totalBytes / 1024).toFixed(2) + ' KB';
+        return totalBytes + ' B';
+    } catch (e) {
+        return '暂不可用';
+    }
+}
+
 async function getCFTraffic(env, type) {
     if (!env.CF_API_TOKEN || !env.CF_ZONE_ID) return "缺少变量";
     try {
@@ -6619,7 +9778,7 @@ async function getCFTodayStats(env) {
 }
 
 // 用于生成 TG 播报消息的核心工具函数 (单面板 + 流量之王统计版)
-async function sendTgStats(env, chatId) {
+async function sendTgStats(env, chatId, botTokenOverride) {
     try {
         const totalQuery = await env.DB.prepare(`SELECT COUNT(*) as count FROM visitor_logs WHERE date(timestamp, '+8 hours') = date('now', '+8 hours')`).first();
         const topRegionQuery = await env.DB.prepare(`SELECT country, COUNT(*) as c FROM visitor_logs WHERE date(timestamp, '+8 hours') = date('now', '+8 hours') GROUP BY country ORDER BY c DESC LIMIT 1`).first();
@@ -6634,9 +9793,9 @@ async function sendTgStats(env, chatId) {
 
         // 获取多时间维度流量
         const [trafficToday, traffic7d, traffic30d] = await Promise.all([
-            getCFTraffic(env, 'today'),
-            getCFTraffic(env, 7),
-            getCFTraffic(env, 30)
+            getCFEmbyTraffic(env, 'today'),
+            getCFEmbyTraffic(env, 7),
+            getCFEmbyTraffic(env, 30)
         ]);
 
         // ================= 新增：获取今日流量消耗 TOP 1 节点 =================
@@ -6722,14 +9881,16 @@ async function sendTgStats(env, chatId) {
             `今日总播放次数: ${totalStr} 次\n` +
             `最多访问地区: ${regionStr}\n` +
             `最喜欢的EMBY: ${nodeStr}\n\n` +
-            `实际流量消耗:\n` +
+            `Emby 域名流量:\n` +
             `当天内: ${trafficToday}\n` +
             `七天内: ${traffic7d}\n` +
             `30天内: ${traffic30d}\n\n` +
             `今日流量之王:\n` +
             `${topNodeMsg}`;
 
-        await fetch(`https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, {
+        const tgStatsToken = String(botTokenOverride || env.TG_BOT_TOKEN || '').trim();
+        if (!tgStatsToken) return;
+        await fetch(`https://api.telegram.org/bot${tgStatsToken}/sendMessage`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ chat_id: chatId, text: msg, parse_mode: 'Markdown' })
@@ -6811,6 +9972,9 @@ async function getNotifyCfg(env) {
     } catch (e) {}
     if (!cfg.serverChanKey && env && env.SERVERCHAN_KEY) cfg.serverChanKey = String(env.SERVERCHAN_KEY).trim();
     if (!cfg.dingTalkWebhook && env && env.DINGTALK_WEBHOOK) cfg.dingTalkWebhook = String(env.DINGTALK_WEBHOOK).trim();
+    // 兼容旧部署：面板未填写时用 Worker 变量兜底；面板填入后始终以面板为准（不锁定面板）
+    if (!cfg.tgToken && env && env.TG_BOT_TOKEN) cfg.tgToken = String(env.TG_BOT_TOKEN).trim();
+    if (!cfg.tgChatId && env && env.TG_CHAT_ID) cfg.tgChatId = String(env.TG_CHAT_ID).trim();
     try { cfg.barkSound = normalizeBarkSound(cfg.barkSound); } catch (e) { cfg.barkSound = ''; }
     return cfg;
 }
@@ -6997,6 +10161,7 @@ async function maybeScanOverdue(env) {
     try {
         if (!env.DB) return;
         if (!memGate('overdue', 120000)) return;
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
         // v3.5.0:原子节流(单条 SQL 抢占,无读后写竞态),沿用 overdue_last_check 键
         if (!(await claimThrottle(env, 'overdue_last_check', (await checkIntervalHours(env)) * 3600000))) return;
         await scanOverdueNotify(env, {});
@@ -7057,6 +10222,7 @@ async function maybeCheckUpdate(env) {
     try {
         if (!env.DB) return;
         if (!memGate('update', 120000)) return;
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
         // v3.5.0:原子节流(单条 SQL 抢占,无读后写竞态),沿用 update_notify_last_check 键
         if (!(await claimThrottle(env, 'update_notify_last_check', (await checkIntervalHours(env)) * 3600000))) return;
         await checkUpdateNotify(env);
@@ -7116,6 +10282,7 @@ async function maybeSendTgGroupDaily(env) {
     try {
         if (!env.DB) return;
         if (!memGate('tgdaily', 120000)) return;
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
         const cfg = await getTgGroupCfg(env);
         if (!cfg.enabled || !cfg.botToken || !cfg.chatId) return;
         // 北京时间:未到点直接返回且不写节流标记,保证到点后首个请求立即检查
@@ -7824,8 +10991,12 @@ async function runEmbyDoctor(route, credentials = {}) {
 const __NORMAL_WORKER = {
     // 每天自动运行发送 TG 统计
     async scheduled(event, env, ctx) {
-        if (env.TG_BOT_TOKEN && env.TG_CHAT_ID && env.DB) {
-            ctx.waitUntil(sendTgStats(env, env.TG_CHAT_ID));
+        try { env = await resolveRuntimeEnv(env); } catch (e) {}
+        if (env.DB) {
+            const notifyCfg = await getNotifyCfg(env);
+            const statsToken = runtimeConfigEnvVal(env, 'TG_BOT_TOKEN') || String(notifyCfg.tgToken || '').trim();
+            const statsChat = runtimeConfigEnvVal(env, 'TG_CHAT_ID') || String(notifyCfg.tgChatId || '').trim();
+            if (statsToken && statsChat) ctx.waitUntil(sendTgStats(env, statsChat, statsToken));
         }
         if (env.DB) {
             ctx.waitUntil(scanOverdueNotify(env, ctx));
@@ -7837,6 +11008,10 @@ const __NORMAL_WORKER = {
         // v3.5.4:TG 群机器人日报:配置了 Cron 触发器时也按定时检查(未到点不触发)
         if (env.DB) {
             ctx.waitUntil(maybeSendTgGroupDaily(env));
+        }
+        // 定时把全部节点路由预热到当前机房的 Cache API:冷 isolate 首包不再等 D1。
+        if (env.DB) {
+            ctx.waitUntil(warmAllRoutesTop(env));
         }
     },
 
@@ -8060,13 +11235,14 @@ const __NORMAL_WORKER = {
                 }
                 const body = await request.json();
                 if (body.message && body.message.text === '/stats') {
-                    if (env.DB && env.TG_BOT_TOKEN) {
+                    if (env.DB) {
                         // v3.5.0:只向已配置的通知聊天发送统计,忽略任意第三方伪造的 chat id
                         const tgCfg = await getNotifyCfg(env);
                         const allowedChat = String(tgCfg.tgChatId || env.TG_CHAT_ID || '').trim();
                         const reqChat = body.message.chat && body.message.chat.id;
-                        if (allowedChat && reqChat !== undefined && String(reqChat) === allowedChat) {
-                            ctx.waitUntil(sendTgStats(env, reqChat));
+                        const statsToken = runtimeConfigEnvVal(env, 'TG_BOT_TOKEN') || String(tgCfg.tgToken || '').trim();
+                        if (allowedChat && statsToken && reqChat !== undefined && String(reqChat) === allowedChat) {
+                            ctx.waitUntil(sendTgStats(env, reqChat, statsToken));
                         }
                     }
                 }
@@ -8080,19 +11256,134 @@ const __NORMAL_WORKER = {
 
         // ============ 反代 Token 门禁（D1 存储） ============
         // 配置存 app_config；来访记录存 proxy_hits 表（不占用 KV 免费额度）
-        async function getProxyToken(env) {
+        async function getProxyToken(env, ctx) {
             if (!env.DB) return null;
+            const cacheKey = new Request(ROUTE_CACHE_ORIGIN + '/cfg/proxy_token.json');
+            // 1) 边缘 Cache API: 冷 isolate 也能零 D1 命中
             try {
-                const row = await memoStale('proxy_token', 30000, async () => {
-                    await ensureAppConfig(env);
-                    return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
-                });
-                if (!row || !row.value) return null;
-                return JSON.parse(row.value);
-            } catch (e) { return null; }
+                if (typeof caches !== 'undefined' && caches.default) {
+                    const hit = await withTimeout(caches.default.match(cacheKey), ROUTE_CACHE_TIMEOUT_MS, 'token-cache');
+                    if (hit) {
+                        const cached = await hit.json();
+                        // 只认“已开启”的缓存；旧版本可能把 null/关闭态写进边缘缓存，不能让它继续放行。
+                        if (cached && cached.enabled && cached.key) return cached;
+                    }
+                }
+            } catch (e) {}
+            // 2) D1 回源: 有超时上限, 失败/超时按“未开启”处理, 绝不阻塞首包
+            let row;
+            try {
+                row = await withTimeout(
+                    memoStale('proxy_token', 60000, async () => {
+                        try {
+                            return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
+                        } catch (e) {
+                            if (!/no such table/i.test(String((e && e.message) || e))) throw e;
+                            await ensureAppConfig(env);
+                            return await env.DB.prepare("SELECT value FROM app_config WHERE key = 'proxy_token'").first();
+                        }
+                    }, ctx),
+                    ROUTE_TOKEN_TIMEOUT_MS, 'token-db');
+            } catch (e) {
+                // 超时/异常时只本次放行，不把 null 写进边缘缓存；否则短暂抖动会变成 10 分钟门禁失效。
+                return null;
+            }
+            let val = null;
+            try { if (row && row.value) val = JSON.parse(row.value); } catch (e) { val = null; }
+            try {
+                if (typeof caches !== 'undefined' && caches.default) {
+                    // 只缓存“已开启”的 token 配置。把 null/关闭态写进边缘缓存会让后来开启门禁的节点
+                    // 在其他机房继续放行最多 10 分钟。
+                    if (val && val.enabled && val.key) {
+                        const put = caches.default.put(cacheKey, new Response(JSON.stringify(val), {
+                            headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
+                        }));
+                        if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await withTimeout(put, ROUTE_CACHE_TIMEOUT_MS, 'token-cache-put');
+                    } else {
+                        const del = caches.default.delete(cacheKey);
+                        if (ctx && ctx.waitUntil) ctx.waitUntil(del); else await withTimeout(del, ROUTE_CACHE_TIMEOUT_MS, 'token-cache-del');
+                    }
+                }
+            } catch (e) {}
+            return val;
         }
         function proxyTokenPrefix(pt) {
             return (pt && pt.enabled && pt.key) ? pt.key + '/' : '';
+        }
+        // ============ 路由配置边缘缓存 ============
+        // 稳定 key: 不拼 origin / rev, 面板预热、hkg/lhr 节点、冷 isolate 必须命中同一份。
+        // 失效: 本地写入/删除后主动 delete + 600s TTL 兜底其它机房; 热路径不再查 route_rev。
+        function routeCacheRequest(prefix) {
+            return new Request(ROUTE_CACHE_ORIGIN + '/r2/' + encodeURIComponent(String(prefix)) + '.json');
+        }
+        async function purgeRouteCache(prefix, ctx) {
+            if (!prefix || typeof caches === 'undefined' || !caches.default) return;
+            try {
+                const p = caches.default.delete(routeCacheRequest(prefix));
+                if (ctx && ctx.waitUntil) ctx.waitUntil(p); else await p;
+            } catch (e) {}
+        }
+        const ROUTE_SELECT_COLS = 'target, mode, cache_img, custom_ip, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct, owner';
+        async function getRouteCached(env, prefix, ctx, origin, timing) {
+            const key = routeCacheRequest(prefix);
+            // 1) 边缘缓存命中: 冷 isolate 也零 D1
+            try {
+                if (typeof caches !== 'undefined' && caches.default) {
+                    const hit = await withTimeout(caches.default.match(key), ROUTE_CACHE_TIMEOUT_MS, 'route-cache');
+                    if (hit) {
+                        const cachedRoute = await hit.json();
+                        rememberRouteStale(prefix, cachedRoute);
+                        return cachedRoute;
+                    }
+                }
+            } catch (e) {}
+            // 2) D1 回源。schema 初始化移出热路径: 只有真报缺表/缺列时才补建或补列。
+            const runQuery = () => withTimeout(
+                env.DB.prepare(`SELECT ${ROUTE_SELECT_COLS} FROM routes WHERE prefix = ?`).bind(prefix).first(),
+                ROUTE_DB_TIMEOUT_MS, 'route-db');
+            let route = null;
+            try {
+                route = await runQuery();
+            } catch (e) {
+                const msg = String((e && e.message) || e);
+                if (/no such table|no such column|has no column/i.test(msg)) {
+                    try { await withTimeout(ensureRoutesSchema(env), SCHEMA_INIT_TIMEOUT_MS, 'schema'); } catch (e2) {}
+                    try {
+                        route = await runQuery();
+                    } catch (e3) {
+                        const stale = getRouteStale(prefix);
+                        if (stale) return stale;
+                        throw e3;
+                    }
+                } else {
+                    const stale = getRouteStale(prefix);
+                    if (stale) return stale;
+                    throw e;
+                }
+            }
+            if (route) {
+                rememberRouteStale(prefix, route);
+                try {
+                    if (typeof caches !== 'undefined' && caches.default) {
+                        const put = caches.default.put(key, new Response(JSON.stringify(route), {
+                            headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
+                        }));
+                        if (ctx && ctx.waitUntil) ctx.waitUntil(put); else await withTimeout(put, ROUTE_CACHE_TIMEOUT_MS, 'route-cache-put');
+                    }
+                } catch (e) {}
+            }
+            return route;
+        }
+        async function warmRoutesCache(rows) {
+            if (!rows || !rows.length || typeof caches === 'undefined' || !caches.default) return;
+            for (const row of rows) {
+                if (!row || !row.prefix) continue;
+                try {
+                    await caches.default.put(routeCacheRequest(row.prefix), new Response(JSON.stringify(row), {
+                        headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ROUTE_CACHE_TTL_SEC}` }
+                    }));
+                } catch (e) {}
+            }
         }
         async function recordProxyHit(env, request, path) {
             if (!env.DB) return;
@@ -8299,6 +11590,7 @@ const __NORMAL_WORKER = {
         if (url.pathname === '/' && env.DB) ctx.waitUntil(posterKick(env).catch(() => {}));
 
         const isPanelOrApi = url.pathname === '/' || url.pathname.startsWith('/api/');
+        if (isPanelOrApi) { try { env = await resolveRuntimeEnv(env); } catch (e) {} }
         let ROLE = null;
         if (isPanelOrApi && url.pathname !== '/api/tg-webhook' && url.pathname !== '/api/entry' && url.pathname !== '/api/login' && url.pathname !== '/api/logout') {
             ROLE = await getAuthRole(request);
@@ -8319,8 +11611,11 @@ const __NORMAL_WORKER = {
         // 跨站写请求防护:带 Origin 的非 GET 面板请求,Origin 必须与当前域名一致(CSRF)
         // v3.5.0:同时在此统一做写后失效——任何已登录非 GET 请求都会清节点路由缓存与鉴权指纹缓存
         if (ROLE && request.method !== 'GET' && request.method !== 'HEAD' && request.method !== 'OPTIONS') {
-            memoDelPrefix('route:');   // 后台有写操作 → 清空节点配置缓存
-            memoDel('auth_fps');       // 管理员密码/订阅者可能变化
+            const isReadOnlyPost = url.pathname === '/api/runtime-config/detect' || url.pathname === '/api/runtime-config/discover';
+            if (!isReadOnlyPost) {
+                memoDelPrefix('route:');   // 后台有写操作 → 清空节点配置缓存
+                memoDel('auth_fps');       // 管理员密码/订阅者可能变化
+            }
             const reqOrigin = request.headers.get('Origin');
             if (reqOrigin) {
                 let sameOrigin = false;
@@ -8504,6 +11799,10 @@ const __NORMAL_WORKER = {
                     return Response.json({ success: true });
                 }
                 if (action === 'delete') {
+                    try {
+                        const { results: owned } = await env.DB.prepare('SELECT prefix FROM routes WHERE owner = ?').bind(String(id)).all();
+                        for (const r of (owned || [])) await purgeRouteCacheTop(r.prefix);
+                    } catch (e) {}
                     await env.DB.prepare('DELETE FROM routes WHERE owner = ?').bind(String(id)).run();
                     await env.DB.prepare('DELETE FROM panel_users WHERE id = ?').bind(id).run();
                     memoDel('panel_users'); memoDelPrefix('route:');
@@ -8513,7 +11812,93 @@ const __NORMAL_WORKER = {
             } catch (e) { return Response.json({ success: false, error: e.message }); }
         }
 
-        // 版本信息（登录可见）：当前版本 + 更新提醒开关
+        // Emby 子用户（独立于面板用户，仅管理员）
+        if (url.pathname === '/api/emby-users' && request.method === 'GET') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                await ensureSubSchema(env);
+                const { results } = await env.DB.prepare('SELECT id, name, username, enabled, note, node_prefix, node_prefixes, created_at, last_login FROM emby_subusers ORDER BY id').all();
+                const users = (results || []).map(u => Object.assign({}, u, { node_prefixes: subNodeList(u) }));
+                return Response.json({ success: true, users });
+            } catch (e) { return Response.json({ success: false, error: e.message }); }
+        }
+        if (url.pathname === '/api/emby-users' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                await ensureUsersSchema(env);
+                await ensureSubSchema(env);
+                const b = await request.json();
+                const action = String(b.action || '');
+                if (action === 'create') {
+                    const name = String(b.name || '').trim().slice(0, 40);
+                    const username = String(b.username || '').trim().toLowerCase();
+                    const password = String(b.password || '').trim();
+                    const note = String(b.note || '').trim().slice(0, 100);
+                    const rawNodes = Array.isArray(b.node_prefixes) ? b.node_prefixes : (b.node_prefix ? [b.node_prefix] : []);
+                    const nodePrefixes = Array.from(new Set(rawNodes.map(x => String(x || '').trim()).filter(Boolean)));
+                    if (!nodePrefixes.length) return Response.json({ success: false, error: '请选择至少一个所属节点' });
+                    if (nodePrefixes.length > 100) return Response.json({ success: false, error: '一次最多绑定 100 个节点' });
+                    const ph = nodePrefixes.map(() => '?').join(',');
+                    const nodes = await env.DB.prepare('SELECT prefix FROM routes WHERE prefix IN (' + ph + ')').bind(...nodePrefixes).all();
+                    const found = new Set((nodes.results || []).map(r => String(r.prefix)));
+                    const missing = nodePrefixes.filter(x => !found.has(x));
+                    if (missing.length) return Response.json({ success: false, error: '这些节点已不存在：' + missing.join('、') });
+                    if (!USER_SUFFIX_RE.test(username)) return Response.json({ success: false, error: '登录名需为 3-24 位小写字母/数字/下划线/短横线' });
+                    if (USER_RESERVED_SUFFIX.indexOf(username) >= 0) return Response.json({ success: false, error: '该登录名是系统保留词,请更换' });
+                    if (password.length < 6 || password.length > 64) return Response.json({ success: false, error: '密码需 6-64 位' });
+                    const dup = await env.DB.prepare('SELECT id FROM emby_subusers WHERE LOWER(username) = ?').bind(username).first();
+                    if (dup) return Response.json({ success: false, error: '该 Emby 登录名已存在' });
+                    const panelDup = await env.DB.prepare('SELECT id FROM panel_users WHERE LOWER(suffix) = ?').bind(username).first();
+                    if (panelDup) return Response.json({ success: false, error: '该登录名与面板用户后缀冲突,请换一个' });
+                    await env.DB.prepare('INSERT INTO emby_subusers (name, username, pass_hash, enabled, note, node_prefix, node_prefixes) VALUES (?, ?, ?, 1, ?, ?, ?)')
+                        .bind(name || username, username, await subMakePasswordHash(password), note, nodePrefixes[0], JSON.stringify(nodePrefixes)).run();
+                    return Response.json({ success: true });
+                }
+                const id = parseInt(b.id, 10);
+                if (!id) return Response.json({ success: false, error: '参数错误' });
+                const u = await env.DB.prepare('SELECT * FROM emby_subusers WHERE id = ?').bind(id).first();
+                if (!u) return Response.json({ success: false, error: 'Emby 子用户不存在' });
+                if (action === 'resetpw') {
+                    const password = String(b.password || '').trim();
+                    if (password.length < 6 || password.length > 64) return Response.json({ success: false, error: '密码需 6-64 位' });
+                    await env.DB.prepare('UPDATE emby_subusers SET pass_hash = ? WHERE id = ?').bind(await subMakePasswordHash(password), id).run();
+                    await env.DB.prepare('DELETE FROM emby_tokens WHERE subuser_id = ?').bind(id).run();
+                    return Response.json({ success: true });
+                }
+                if (action === 'update') {
+                    let nextNodes = subNodeList(u);
+                    if (b.node_prefixes !== undefined || b.node_prefix !== undefined) {
+                        const rawNodes = Array.isArray(b.node_prefixes) ? b.node_prefixes : (b.node_prefix ? [b.node_prefix] : []);
+                        nextNodes = Array.from(new Set(rawNodes.map(x => String(x || '').trim()).filter(Boolean)));
+                        if (!nextNodes.length) return Response.json({ success: false, error: '请选择至少一个所属节点' });
+                        const ph = nextNodes.map(() => '?').join(',');
+                        const nodes = await env.DB.prepare('SELECT prefix FROM routes WHERE prefix IN (' + ph + ')').bind(...nextNodes).all();
+                        const found = new Set((nodes.results || []).map(r => String(r.prefix)));
+                        const missing = nextNodes.filter(x => !found.has(x));
+                        if (missing.length) return Response.json({ success: false, error: '这些节点已不存在：' + missing.join('、') });
+                    }
+                    const prevKey = JSON.stringify(subNodeList(u));
+                    const nextKey = JSON.stringify(nextNodes);
+                    await env.DB.prepare('UPDATE emby_subusers SET name = ?, note = ?, enabled = ?, node_prefix = ?, node_prefixes = ? WHERE id = ?')
+                        .bind(b.name !== undefined ? String(b.name).trim().slice(0, 40) : u.name,
+                              b.note !== undefined ? String(b.note).trim().slice(0, 100) : u.note,
+                              b.enabled !== undefined ? (b.enabled ? 1 : 0) : u.enabled,
+                              nextNodes[0] || '', nextKey, id).run();
+                    if (nextKey !== prevKey) await env.DB.prepare('DELETE FROM emby_tokens WHERE subuser_id = ?').bind(id).run();
+                    return Response.json({ success: true });
+                }
+                if (action === 'delete') {
+                    await env.DB.prepare('DELETE FROM emby_tokens WHERE subuser_id = ?').bind(id).run();
+                    await env.DB.prepare("DELETE FROM emby_watch WHERE group_key = ?").bind('s:' + String(id)).run();
+                    await env.DB.prepare('DELETE FROM emby_subusers WHERE id = ?').bind(id).run();
+                    return Response.json({ success: true });
+                }
+                return Response.json({ success: false, error: '未知操作' });
+            } catch (e) { return Response.json({ success: false, error: e.message }); }
+        }
+
+
+// 版本信息（登录可见）：当前版本 + 更新提醒开关
         if (url.pathname === '/api/version' && request.method === 'GET') {
             let updateNotify = true;
             try {
@@ -8812,6 +12197,7 @@ const __NORMAL_WORKER = {
                     await ensureAppConfig(env);
                     await env.DB.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').bind('proxy_token', JSON.stringify({ enabled, key })).run();
                     memoDel('proxy_token');
+                    try { if (typeof caches !== 'undefined' && caches.default) await caches.default.delete(new Request(ROUTE_CACHE_ORIGIN + '/cfg/proxy_token.json')); } catch (e) {}
                     return Response.json({ success: true });
                 }
                 if (data.notify !== undefined) {
@@ -8884,6 +12270,101 @@ const __NORMAL_WORKER = {
                 return Response.json({ success: true });
             } catch (e) {
                 return Response.json({ success: false, error: e.message });
+            }
+        }
+
+        // ============ 极简部署：面板配置 CF 参数 + 功能/变量检测（仅管理员，只读无副作用）============
+        if (url.pathname === '/api/runtime-config' && request.method === 'GET') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const fields = {};
+                for (const key of RUNTIME_CONFIG_KEYS) {
+                    const def = RUNTIME_CONFIG_FIELDS[key];
+                    const m = meta[key] || { value: '', source: 'default', locked: false };
+                    fields[key] = { key, envKey: def.envKey, label: def.label, placeholder: def.placeholder, value: m.value, source: m.source, locked: m.locked };
+                }
+                return Response.json({
+                    success: true,
+                    fields,
+                    envReady: {
+                        db: !!rawEnv.DB,
+                        adminToken: !!rawEnv.ADMIN_TOKEN,
+                        cfApiToken: !!rawEnv.CF_API_TOKEN
+                    },
+                    readonlyKeys: ['ADMIN_TOKEN', 'CF_API_TOKEN']
+                });
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
+            }
+        }
+        if (url.pathname === '/api/runtime-config' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                if (!env.DB) return Response.json({ success: false, error: 'D1 未绑定：请在 Worker 设置里绑定名为 DB 的 D1 数据库' });
+                const body = await request.json();
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const oldRaw = await getRuntimePanelRaw(rawEnv, { fresh: true });
+                const nextRaw = Object.assign({}, oldRaw);
+                let changed = false;
+                for (const key of RUNTIME_CONFIG_KEYS) {
+                    if (body[key] === undefined) continue;
+                    const def = RUNTIME_CONFIG_FIELDS[key];
+                    if (meta[key] && meta[key].locked) {
+                        const incoming = validateRuntimeField(key, body[key]);
+                        const oldNorm = key === 'cfDomain' ? normalizeCFDomain(meta[key].value) : String(meta[key].value || '').trim();
+                        if (!incoming.ok || incoming.value !== oldNorm) {
+                            return Response.json({ success: false, error: def.envKey + ' 已由 Worker 环境变量设置，面板为只读' });
+                        }
+                        continue;
+                    }
+                    const checked = validateRuntimeField(key, body[key]);
+                    if (!checked.ok) return Response.json({ success: false, error: checked.error });
+                    if (String(nextRaw[key] == null ? '' : nextRaw[key]) !== checked.value) {
+                        nextRaw[key] = checked.value;
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    await ensureAppConfig(env);
+                    await env.DB.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').bind(RUNTIME_CONFIG_APP_KEY, JSON.stringify(nextRaw)).run();
+                    clearRuntimeConfigCache();
+                }
+                const freshMeta = await getRuntimeConfigMeta(rawEnv, { fresh: true });
+                const fields = {};
+                for (const key of RUNTIME_CONFIG_KEYS) {
+                    const def = RUNTIME_CONFIG_FIELDS[key];
+                    const m = freshMeta[key] || { value: '', source: 'default', locked: false };
+                    fields[key] = { key, envKey: def.envKey, label: def.label, placeholder: def.placeholder, value: m.value, source: m.source, locked: m.locked };
+                }
+                return Response.json({ success: true, changed, fields });
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
+            }
+        }
+        if (url.pathname === '/api/runtime-config/detect' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const features = await buildRuntimeCapabilities(env, meta);
+                return Response.json({ success: true, features, checkedAt: new Date().toISOString() });
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
+            }
+        }
+        if (url.pathname === '/api/runtime-config/discover' && request.method === 'POST') {
+            if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
+            try {
+                const rawEnv = runtimeRawEnvOf(env);
+                const meta = runtimeConfigMetaOf(env) || await getRuntimeConfigMeta(rawEnv);
+                const host = request.headers.get('Host') || url.host;
+                const result = await discoverRuntimeConfigCandidates(env, meta, host);
+                return Response.json(result);
+            } catch (e) {
+                return Response.json({ success: false, error: e.message }, { status: 500 });
             }
         }
 
@@ -9729,6 +13210,7 @@ if (ROLE !== 'admin') return new Response('Forbidden', { status: 403 });
                     if (r.prefix && r.target && !r.owner) {
                         await env.DB.prepare('INSERT OR REPLACE INTO routes (prefix, target, mode, remark, last_play, icon, cache_img, sort_order, custom_ip, watch_limit, tg_bot_url, node_user, node_pass, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
                             .bind(r.prefix, r.target, r.mode || 'off', r.remark || '', r.last_play || '', r.icon || '', r.cache_img || 'on', r.sort_order || 0, r.custom_ip || '', r.watch_limit || '0', r.tg_bot_url, r.node_user || '', r.node_pass || '', r.redirect_direct === 'on' ? 'on' : 'off', r.redirect_rules || '', r.emos_id || '', r.emos_name || '', r.emos_aggregate === 'on' ? 'on' : 'off', r.strm_opt === 'on' ? 'on' : 'off', r.force_direct === 'on' ? 'on' : 'off').run();
+                        await purgeRouteCacheTop(r.prefix);
                     }
                 }
                 memoDelPrefix('route:');
@@ -9794,6 +13276,9 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                     LEFT JOIN request_stats s ON r.prefix = s.prefix AND s.date = ? ${whereSql}
                     ORDER BY r.sort_order ASC, r.prefix ASC
                 `).bind(...bindArgs).all();
+
+                // 面板打开时顺带预热路由 Cache API: 部署后第一次播放不再吃 D1 冷启动。
+                if (ctx && ctx.waitUntil) { try { ctx.waitUntil(warmRoutesCache(routes)); } catch (e) {} }
 
                 // —— v3.4.48:搜索参数 q(服务端按源站链接/域名/备注/后缀匹配;订阅用户看不到 target 也能用链接搜出节点,返回仍剥离 target 不泄露)——
                 const searchQ = (url.searchParams.get('q') || '').trim().toLowerCase();
@@ -9975,9 +13460,10 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 if (ROLE === 'user' && AUTH_USER) {
                     const r = await env.DB.prepare('DELETE FROM routes WHERE prefix = ? AND owner = ?').bind(prefix, String(AUTH_USER.id)).run();
                     memoDelPrefix('route:');
+                    await purgeRouteCacheTop(prefix);
                     return Response.json({ success: !!r && !!(r.meta && r.meta.changes > 0) });
                 }
-                await env.DB.prepare('DELETE FROM routes WHERE prefix = ?').bind(prefix).run(); memoDelPrefix('route:'); return Response.json({ success: true });
+                await env.DB.prepare('DELETE FROM routes WHERE prefix = ?').bind(prefix).run(); memoDelPrefix('route:'); await purgeRouteCacheTop(prefix); return Response.json({ success: true });
             }
             return new Response("Method not allowed", { status: 405 });
         }
@@ -9987,7 +13473,7 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
         // ==========================================
         let targetUrls = []; let currentMode = 'off'; let enableCache = true; let remainingPath = '';
         let redirectDirect = false; let redirectRules = []; let strmOpt = false; let forceDirect = false;
-        let decodedPath; try { decodedPath = decodeURIComponent(url.pathname); } catch (e) { decodedPath = url.pathname; } let matchedPrefix = null;
+        let decodedPath; try { decodedPath = decodeURIComponent(url.pathname); } catch (e) { decodedPath = url.pathname; } let matchedPrefix = null; let matchedRoute = null; let subAuth = null;
         let proxyOrigin = new URL(request.url).origin;
 
         // 反代 Token 门禁：开启后代理路径必须带 /密钥/ 前缀
@@ -10219,6 +13705,29 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
             }
             try {
                 const parsed = new URL(location);
+                // 源站若用自身公网域名生成绝对 302，而该域名恰好就是反代域名，
+                // 必须把它当成本地节点路径，而不是“外部绝对 URL”再编码一层。
+                // 否则会生成 /前缀/https%3A%2F%2F反代域名...，Worker 再 fetch 自己，最终 522。
+                const proxyParsed = new URL(proxyOrigin);
+                if (parsed.host === proxyParsed.host) {
+                    const localPath = parsed.pathname + parsed.search + parsed.hash;
+                    const prefix = safePrefix || '';
+                    if (prefix && (localPath === prefix || localPath.startsWith(prefix + '/'))) {
+                        const rest = localPath.slice(prefix.length);
+                        // 兼容已经下发过的旧坏链：/前缀/https%3A%2F%2F反代域名/...
+                        if (/^\/https?%3A/i.test(rest)) {
+                            try {
+                                const inner = new URL(decodeURIComponent(rest.slice(1)));
+                                if (inner.host === proxyParsed.host) {
+                                    return proxyOrigin + prefix + inner.pathname + inner.search + inner.hash;
+                                }
+                                return rewriteRedirectLocation(inner.href, targetUrl, targetOrigins, proxyOrigin, safePrefix);
+                            } catch (e) {}
+                        }
+                        return proxyOrigin + localPath;
+                    }
+                    return proxyOrigin + prefix + (localPath.startsWith('/') ? localPath : '/' + localPath);
+                }
                 if (targetOrigins.includes(parsed.origin)) {
                     if (!safePrefix) return `${proxyOrigin}/${encodeURIComponent(location)}`;
                     return proxyOrigin + safePrefix + parsed.pathname + parsed.search + parsed.hash;
@@ -10265,56 +13774,103 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
         //
         // 这样普通 Emby 和 HUD/UHD Emby 都可以在同一节点内完成“加 /emby”或“去 /emby”的双向回退，
         // 避免某些客户端因为固定拼接 /emby 而只在部分服务器上失效。
+        // 某些服会把错误路径统一回登录页、空响应或 HTML 错误页，HTTP 仍是 200。
+        // 旧逻辑只看 404/502/503/504，会直接把这个 200 当成成功，表现就是“能打开但播不了”。
+        function isLikelyMediaStreamPath(pathname) {
+            const value = String(pathname || '');
+            return /\/(?:videos?|audio|stream|original|transcode|live|hls|dash|playlist|segments?|subtitles?|attachments?|download)(?:\/|$)/i.test(value)
+                || /\.(?:mkv|mp4|ts|m4v|webm|flv|mov|avi|m3u8|mpd|aac|mp3|flac|m4a|ogg|opus)(?:$|[?#])/i.test(value);
+        }
+        function isBadCandidateResponse(response, requestPath, method) {
+            const status = response.status;
+            const path = String(requestPath || '/');
+            const looksMedia = isLikelyMediaStreamPath(path);
+            const looksApi = isLikelyMediaServerPath(path);
+            const looksWeb = /(?:^|\/)(?:web|index\.html|favicon\.ico|manifest\.json|serviceworker\.js)(?:\/|$|\?)/i.test(path);
+            const retryableStatus = status === 404 || status === 502 || status === 503 || status === 504
+                || ((method === 'GET' || method === 'HEAD' || /PlaybackInfo/i.test(path))
+                    && [400, 401, 403, 405, 406, 410, 500, 501].includes(status));
+            if (retryableStatus) return true;
+            if ([301, 302, 303, 307, 308].includes(status)) {
+                const location = (response.headers.get('location') || '').toLowerCase();
+                if (/\/(?:web|login|signin|index\.html)(?:\/|$|\?)/i.test(location)) return true;
+                if (location === '/' && (looksMedia || looksApi)) return true;
+            }
+            if ((status === 200 || status === 206) && !looksWeb) {
+                const contentType = (response.headers.get('content-type') || '').toLowerCase();
+                const contentLength = response.headers.get('content-length');
+                if (contentType.includes('text/html') && (looksMedia || looksApi)) return true;
+                if (contentLength === '0' && method !== 'HEAD' && (method === 'GET' || looksMedia || /PlaybackInfo/i.test(path))) return true;
+                if (contentType.includes('application/json') && looksMedia) return true;
+                if ((contentType.startsWith('video/') || contentType.startsWith('audio/') || contentType.includes('octet-stream')) && looksApi && !looksMedia) return true;
+            }
+            return false;
+        }
+        function upstreamCandidateKey(targetBase, request, remainingPath) {
+            try {
+                const parsed = new URL(targetBase);
+                const kind = isLikelyMediaStreamPath(remainingPath) ? 'media' : 'api';
+                return parsed.origin + parsed.pathname.replace(/\/+$/, '') + '|' + (request.headers.get('user-agent') || '') + '|' + kind;
+            } catch (e) { return ''; }
+        }
+        function orderUpstreamCandidates(candidates, targetBase, request, remainingPath) {
+            const key = upstreamCandidateKey(targetBase, request, remainingPath);
+            if (!key) return candidates;
+            const preferred = upstreamCandidatePreference.get(key);
+            if (!preferred) return candidates;
+            const index = candidates.indexOf(preferred);
+            if (index <= 0) return candidates;
+            const ordered = candidates.slice();
+            ordered.splice(index, 1);
+            ordered.unshift(preferred);
+            return ordered;
+        }
+        function rememberUpstreamCandidate(key, candidateUrl) {
+            if (!key) return;
+            if (upstreamCandidatePreference.size > 800) upstreamCandidatePreference.clear();
+            upstreamCandidatePreference.set(key, candidateUrl);
+        }
+
         function buildUpstreamCandidates(targetBase, remainingPath, search) {
             const candidates = [];
             const pushUnique = (value) => {
                 if (value && !candidates.includes(value)) candidates.push(value);
             };
 
+            // 原始拼接保持为旧行为，不做任何路径改写；只有 target 和请求都带
+            // /emby 时，才在它前面插入一个去重候选。
             const primary = targetBase + remainingPath + search;
-            pushUnique(primary);
 
             try {
                 const parsed = new URL(targetBase);
                 const basePath = (parsed.pathname || '/').replace(/\/+$/, '') || '/';
                 const requestPath = remainingPath || '/';
-
-                // 只有当 target 本身没有配置任何子路径时，才尝试 /emby 回退。
-                // 如果用户已经明确把线路写成了 https://host/emby，再补一次会变成 /emby/emby/...，
-                // 这反而会把原本正确的请求打坏，所以这里必须先判断 basePath 是根路径。
                 const hasNoBasePath = (basePath === '/');
                 const requestAlreadyHasEmbyPrefix = /^\/emby(?:\/|$)/i.test(requestPath);
+                const targetBaseHasEmbyPrefix = /\/emby$/i.test(basePath);
 
+                // target 已经带 /emby，客户端又固定补了一层 /emby：先去掉请求路径开头的
+                // 一层或多层 /emby，避免拼成 /emby/emby/...。原始拼接继续作为第二候选，
+                // 仅当去重版失败时才回退，兼容历史上确实依赖双层 /emby 的服。
+                if (targetBaseHasEmbyPrefix && requestAlreadyHasEmbyPrefix) {
+                    const dedupedPath = requestPath.replace(/^(?:\/emby)+(?=\/|$)/i, '') || '/';
+                    pushUnique(targetBase.replace(/\/+$/, '') + dedupedPath + search);
+                }
+
+                pushUnique(primary);
+
+                // 只有当 target 本身没有配置任何子路径时，才尝试 /emby 回退。
                 if (hasNoBasePath && !requestAlreadyHasEmbyPrefix && isLikelyMediaServerPath(requestPath)) {
                     pushUnique(`${parsed.origin}/emby${requestPath}${search}`);
                 }
 
-                // 反向回退：
-                // 某些客户端会固定把媒体/接口地址补成 /emby/...，但普通 Emby 真实入口其实在根路径。
-                // 例如 PlaybackInfo 被客户端请求成 /emby/videos/...，源站根路径部署时会 404，
-                // 这时自动再试一次去掉 /emby 前缀后的 /videos/...。
+                // 反向回退：target 是根路径，但客户端自己固定补了 /emby/Items/...
                 if (hasNoBasePath && requestAlreadyHasEmbyPrefix && isLikelyMediaServerPath(requestPath)) {
                     const strippedRequestPath = requestPath.replace(/^\/emby(?=\/|$)/i, '') || '/';
                     pushUnique(`${parsed.origin}${strippedRequestPath}${search}`);
                 }
 
                 // 兼容“绝对 URL 透传”场景。
-                // 你这次抓到的请求已经不是 /uhd/Items/...，而是：
-                // /uhd/https://v1.uhdnow.com/Items/{id}/PlaybackInfo?...
-                //
-                // 这说明客户端拿到的 PlaybackInfo 返回里已经是一个绝对地址，
-                // Worker 也确实按“绝对 URL 反代”逻辑在工作；但问题是这个绝对地址本身少了 /emby，
-                // 所以当前逻辑会老老实实去请求：
-                // https://v1.uhdnow.com/Items/{id}/PlaybackInfo
-                // 然后被源站 nginx 回 404。
-                //
-                // 这里额外补一个候选：
-                // 如果 targetBase 自己已经是完整绝对 URL，且它的 pathname 看起来像 Emby API，
-                // 但 pathname 又不是以 /emby 开头，那么自动再试一次：
-                // https://host/emby + pathname
-                //
-                // 这样不管请求来自“线路前缀模式”还是“绝对 URL 透传模式”，
-                // 只要真实上游挂在 /emby 子路径下，都能在同一节点内完成回退。
                 const targetAlreadyHasEmbyPrefix = /^\/emby(?:\/|$)/i.test(parsed.pathname || '/');
                 if (!targetAlreadyHasEmbyPrefix && isLikelyMediaServerPath(parsed.pathname || '/')) {
                     const passthroughSearch = parsed.search || search;
@@ -10322,18 +13878,16 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 }
 
                 // 对“绝对 URL 透传”同样做一次反向 /emby 去除回退。
-                // 这样如果客户端缓存/拼接出来的是 https://host/emby/videos/...，
-                // 而真实普通 Emby 在根路径 /videos/...，当前节点内也能自动修复。
-                //
-                // 注意这里仍然是“补一个低优先级候选”，不会抢在原始 /emby 路径前面。
-                // 所以 UHD/HUD 如果真实就是 /emby 子路径部署，主候选仍然会先命中；
-                // 只有主候选失败后，才会尝试去掉 /emby，避免把原本正常的 UHD 路径扰乱。
+                // 但不能把 target=https://host/emby 再反推成 https://host/：
+                // 很多服根路径会返回 200 登录页，反而把真正的播放失败掩盖掉。
                 if (targetAlreadyHasEmbyPrefix && isLikelyMediaServerPath(parsed.pathname || '/')) {
                     const passthroughSearch = parsed.search || search;
                     const strippedPathname = (parsed.pathname || '/').replace(/^\/emby(?=\/|$)/i, '') || '/';
-                    pushUnique(`${parsed.origin}${strippedPathname}${passthroughSearch}${parsed.hash || ''}`);
+                    if (strippedPathname !== '/') pushUnique(`${parsed.origin}${strippedPathname}${passthroughSearch}${parsed.hash || ''}`);
                 }
-            } catch (e) {}
+            } catch (e) {
+                pushUnique(primary);
+            }
 
             return candidates;
         }
@@ -10526,22 +14080,24 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
 
             try {
                 if (!env.DB) return new Response(`404: Node not found (DB not bound)`, { status: 404 });
-                // v3.5.0:路由表 schema 初始化(建表/加列)仅首次执行,后续请求直接查表/走缓存
-                await ensureRoutesSchema(env);
-                // 真用户系统:第一段是某个用户的专属后缀 → 节点前缀为「后缀/节点名」(两段),并校验用户未被停用
-                try {
-                    const _us = (await getUsersCached(env)).find(u => u.suffix === prefix);
-                    if (_us) {
-                        if (!_us.enabled) return new Response('Forbidden', { status: 403 });
-                        if (!pathParts[2]) return new Response(`Not Found`, { status: 404 });
-                        prefix = prefix + '/' + pathParts[2]; prefixSegs = 2; userOwnerId = String(_us.id);
-                    }
-                } catch (e) {}
-                // v3.5.0:节点配置内存缓存 10 秒(写操作后由 memoDelPrefix('route:') 失效),不再每次反代请求查 D1
-                route = await memoStale('route:' + prefix, 10000, async () => {
-                    const stmt = env.DB.prepare(`SELECT target, mode, cache_img, custom_ip, redirect_direct, redirect_rules, emos_id, emos_name, emos_aggregate, strm_opt, force_direct, owner FROM routes WHERE prefix = ?`);
-                    return await stmt.bind(prefix).first();
-                });
+                // schema 初始化完全移出热路径: 只有 D1 查询报 "no such table" 时才补建
+                // (getRouteCached 内处理), 冷 isolate 不再跑 27 条 DDL。
+                const tokenPromise = getProxyToken(env, ctx).catch(() => null);
+                // 先查普通节点；命中后不再做 users 全表查询（大多数播放请求走这里）。
+                route = await getRouteCached(env, prefix, ctx, proxyOrigin);
+                // 未命中才检查是否为「用户后缀/节点名」两段式节点。
+                if (!route) {
+                    try {
+                        const _users = await withTimeout(getUsersCached(env), ROUTE_DB_TIMEOUT_MS, 'users').catch(() => []);
+                        const _us = _users.find(u => u.suffix === prefix);
+                        if (_us) {
+                            if (!_us.enabled) return new Response('Forbidden', { status: 403 });
+                            if (!pathParts[2]) return new Response(`Not Found`, { status: 404 });
+                            prefix = prefix + '/' + pathParts[2]; prefixSegs = 2; userOwnerId = String(_us.id);
+                            route = await getRouteCached(env, prefix, ctx, proxyOrigin);
+                        }
+                    } catch (e) {}
+                }
                 if (!route || (prefixSegs === 2 && String(route.owner || '') !== userOwnerId)) { memoDel('route:' + prefix); return new Response(`404: Node not found`, { status: 404 }); }
 
                 currentMode = route.mode || 'off'; enableCache = (route.cache_img !== 'off');
@@ -10549,17 +14105,54 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 strmOpt = route.strm_opt === 'on';
                 forceDirect = route.force_direct === 'on' || env.FORCE_DIRECT_PLAY === '1';
                 try { redirectRules = route.redirect_rules ? JSON.parse(route.redirect_rules) : []; if (!Array.isArray(redirectRules)) redirectRules = []; } catch (e) { redirectRules = []; }
-                matchedPrefix = prefix; remainingPath = '/' + pathParts.slice(1 + prefixSegs).join('/');
+                matchedPrefix = prefix; matchedRoute = route; remainingPath = '/' + pathParts.slice(1 + prefixSegs).join('/');
                 let tokenPrefixForNormalize = '';
-                try { const ptN = await getProxyToken(env); if (ptN && ptN.enabled && ptN.key) tokenPrefixForNormalize = ptN.key; } catch(e) {}
+                try { const ptN = await tokenPromise; if (ptN && ptN.enabled && ptN.key) tokenPrefixForNormalize = ptN.key; } catch(e) {}
                 remainingPath = normalizeRemainingPathForPlayback(remainingPath, matchedPrefix, tokenPrefixForNormalize);
                 targetUrls = route.target.split(',').map(s => s.trim()).filter(Boolean);
+
+                // 子用户登录：播放器用「Emby 子用户名 + 独立密码」登录，代理换发虚拟 token，
+                // 背后仍然用节点配置的上游 Emby 账号取流。原站账号登录继续走原透传逻辑。
+                if (request.method === 'POST' && /\/Users\/AuthenticateByName\/?$/i.test(remainingPath)) {
+                    const handledLogin = await subHandleLogin(env, request, route, prefix, url);
+                    if (handledLogin) return handledLogin;
+                }
+                // 带 vsub_ 的请求：把虚拟 token / 虚拟 UserId 换成上游真实值。
+                subAuth = await resolveSubAuth(env, request, url, prefix);
+                if (subAuth) {
+                    remainingPath = subRewriteUserIdInPath(remainingPath, subAuth.virtualUserId, subAuth.realUserId);
+                    const authKeys = ['api_key', 'x-emby-token', 'x-mediabrowser-token', 'access_token', 'token'];
+                    for (const key of Array.from(url.searchParams.keys())) {
+                        const lk = String(key).toLowerCase();
+                        if (authKeys.includes(lk) && url.searchParams.get(key) === subAuth.token) url.searchParams.set(key, subAuth.realToken);
+                        else if ((lk === 'userid' || lk === 'x-emby-userid' || lk === 'x-mediabrowser-userid') && url.searchParams.get(key) === subAuth.virtualUserId) url.searchParams.set(key, subAuth.realUserId);
+                    }
+                }
 
                 if (remainingPath.startsWith('/http://') || remainingPath.startsWith('/https://')) { targetUrls = [remainingPath.substring(1)]; remainingPath = ''; }
             } catch (e) { return new Response("DB Error: " + e.message, { status: 500 }); }
         }
 
         if (targetUrls.length === 0) return new Response("404: Target empty", { status: 404 });
+
+        // 子用户本地列表与已看操作：Resume / NextUp / 已看列表不能交给共享上游账号计算。
+        if (matchedRoute && subAuth) {
+            const subOrigins = getTargetOrigins(targetUrls);
+            const subSafePrefix = matchedPrefix ? '/' + proxyTokenPrefix(await getProxyToken(env)) + matchedPrefix : '';
+            if (request.method === 'GET') {
+                const localData = await subHandleLocalList(env, matchedRoute, { token: subAuth.realToken, userId: subAuth.realUserId }, matchedPrefix, subAuth.group, remainingPath, url);
+                if (localData) {
+                    const out = rewriteSourceUrlsInJson(localData, subOrigins, proxyOrigin, subSafePrefix);
+                    return new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' } });
+                }
+            }
+            if (request.method === 'POST' || request.method === 'DELETE') {
+                const playedResponse = await subHandlePlayedAction(env, request, matchedPrefix, subAuth.group, remainingPath);
+                if (playedResponse) return playedResponse;
+            }
+            // 播放开始 / 进度 / 停止：写本地子用户观看状态（进度 30 秒节流，停止强制写）。
+            try { await subRecordWatch(env, request, matchedPrefix, subAuth.group, remainingPath); } catch (e) { console.log('sub watch write failed:', e.message); }
+        }
 
         // ==========================================
         // 2.75 EMOS 聚合伪装(3.4.30)
@@ -10765,13 +14358,15 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
         }
 
         for (let i = 0; i < targetUrls.length; i++) {
-            const candidateUrls = buildUpstreamCandidates(targetUrls[i], remainingPath, url.search);
+            const candidateKey = upstreamCandidateKey(targetUrls[i], request, remainingPath);
+            const candidateUrls = orderUpstreamCandidates(buildUpstreamCandidates(targetUrls[i], remainingPath, url.search), targetUrls[i], request, remainingPath);
 
             for (let j = 0; j < candidateUrls.length; j++) {
                 const targetUrlStr = candidateUrls[j];
                 const targetUrl = new URL(targetUrlStr);
                 const newHeaders = new Headers(request.headers); newHeaders.set("Host", targetUrl.host);
                 stripPanelCookie(newHeaders);
+                if (subAuth) subApplyAuthToHeaders(newHeaders, subAuth);
                 // Doctor-only client disguise. The marker is honored only for a valid admin panel
                 // session and is always removed before the upstream request.
                 newHeaders.delete('X-Emby-Doctor-Test');
@@ -10792,7 +14387,11 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 newHeaders.delete("cf-visitor"); newHeaders.delete("x-forwarded-for"); newHeaders.delete("x-real-ip");
 
                 newHeaders.set("X-Forwarded-Proto", url.protocol.replace(':', ''));
-                newHeaders.set("X-Forwarded-Host", url.host);
+                // 必须回填源站 host，而不是反代自身域名。
+                // 部分 Emby/OpenList 插件会用 X-Forwarded-Host 生成绝对 302；
+                // 若这里填反代域名，302 会指回反代自己，随后被当成外部 URL 编码成
+                // /前缀/https%3A%2F%2F反代域名...，形成自请求循环并返回 522。
+                newHeaders.set("X-Forwarded-Host", targetUrl.host);
 
                 // EMOS 专用模式：按 emos.dpdns.org/proxy 要求——
                 // 必填 EMOS-PROXY-ID / EMOS-PROXY-NAME 两枚头，强制透传真实 IP(X-Forwarded-For)，忽略 custom_ip 伪装
@@ -10848,19 +14447,27 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 try {
                     const modifiedRequest = new Request(targetUrl, fetchInit); const response = await fetch(modifiedRequest);
 
-                    // 这里特意允许“同一 target 的下一候选”继续尝试。
-                    // 也就是说：如果裸路径 /Items/... 回了 404，而 /emby/Items/... 是可用的，
-                    // 就不要立刻把这条线路判死，而是优先在当前线路内部完成一次 /emby 回退重试。
-                    if ((response.status === 404 || response.status === 502 || response.status === 503 || response.status === 504) && j < candidateUrls.length - 1) {
-                        lastError = new Error(`Node ${i+1} candidate ${j+1} returned HTTP ${response.status}`);
+                    // 同一 target 的候选回退：除了 404/5xx，也识别 200 登录页、空响应、
+                    // HTML 错误页、JSON 错误流等“状态成功但内容不对”的情况；否则旧服会
+                    // 拿到一个 200 后直接停止重试，播放器仍然播不出来。
+                    const candidateFailed = isBadCandidateResponse(response, remainingPath, request.method);
+                    if (candidateFailed && j < candidateUrls.length - 1) {
+                        lastError = new Error(`Node ${i+1} candidate ${j+1} returned unusable HTTP ${response.status}`);
+                        try { await response.body?.cancel(); } catch (e) {}
                         continue;
                     }
 
                     if (response.status === 502 || response.status === 503 || response.status === 504) {
                         lastError = new Error(`Node ${i+1} returned HTTP ${response.status}`);
+                        if (candidateKey && j === candidateUrls.length - 1) upstreamCandidatePreference.delete(candidateKey);
                         continue;
                     }
 
+                    if (candidateFailed) {
+                        if (candidateKey && j === candidateUrls.length - 1) upstreamCandidatePreference.delete(candidateKey);
+                    } else if (candidateKey) {
+                        rememberUpstreamCandidate(candidateKey, targetUrlStr);
+                    }
                     finalResponse = response; finalTargetUrl = targetUrl; break;
                 } catch (err) {
                     lastError = err; continue;
@@ -10913,7 +14520,8 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
             if (location && finalTargetUrl) {
                 try {
                     const destination = new URL(location, finalTargetUrl);
-                    const isExternal = (destination.protocol === 'http:' || destination.protocol === 'https:')
+                    const isSelfRedirect = proxyOrigin && destination.host === new URL(proxyOrigin).host;
+                    const isExternal = !isSelfRedirect && (destination.protocol === 'http:' || destination.protocol === 'https:')
                         && !targetOrigins.includes(destination.origin);
                     if (isExternal) {
                         let direct = redirectDirect;
@@ -11026,6 +14634,25 @@ if (request.method === 'POST' && ROLE !== 'admin' && ROLE !== 'subadmin' && ROLE
                 }
             } catch (e) {
                 console.log("PlaybackInfo JSON 重写失败:", e.message);
+            }
+        }
+
+        // 子用户响应：UserData 必须按本地观看状态覆盖，防止共享上游账号的进度串给别的子用户。
+        // 没有本地记录的条目一律清空 Played / PlaybackPositionTicks，避免泄露原站账号历史。
+        if (subAuth && finalResponse.status === 200 && responseHeaders.get("content-type")?.includes("json")) {
+            try {
+                const cloned = finalResponse.clone();
+                const text = await cloned.text();
+                const data = JSON.parse(text);
+                const rows = await subWatchRows(env, matchedPrefix, subAuth.group);
+                const recMap = new Map(rows.map(r => [String(r.item_id), r]));
+                subApplyOverlayToJson(data, recMap);
+                let outData = data;
+                if (hasJsonRewriteCandidate(text, targetOrigins)) outData = rewriteSourceUrlsInJson(outData, targetOrigins, proxyOrigin, safePrefix);
+                dropBodyIntegrityHeaders(responseHeaders);
+                return new Response(JSON.stringify(outData), { status: finalResponse.status, statusText: finalResponse.statusText, headers: responseHeaders });
+            } catch (e) {
+                console.log("子用户 UserData 覆盖失败:", e.message);
             }
         }
 
@@ -11582,20 +15209,6 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--stamp);b
 .badge,.pill{border-radius:999px}
 .hint{color:var(--muted)}
 .login{border-radius:var(--rad);box-shadow:var(--sh)}
-:root[data-panel-theme="apple"]{
-  --bg:#f5f5f7;--surface:#fff;--ink:#1d1d1f;--muted:#6e6e73;--line:rgba(60,60,67,.14);--field:#f2f2f7;
-  --stamp:#007aff;--stamp-soft:rgba(0,122,255,.11);--wait:#b25000;--wait-soft:rgba(255,159,10,.14);--bad:#d70015;--bad-soft:rgba(255,59,48,.11);--off:#8e8e93;--off-soft:#e5e5ea;
-  --green:#248a3d;--green-soft:rgba(52,199,89,.12);--go-bg:#007aff;--primary:#007aff;--scrim:rgba(0,0,0,.26);
-  --grad:linear-gradient(135deg,#0a84ff,#007aff);--glass:rgba(255,255,255,.78);
-  --sh-sm:0 1px 2px rgba(0,0,0,.04),0 3px 10px rgba(0,0,0,.04);--sh:0 8px 30px rgba(0,0,0,.07);--sh-lg:0 24px 70px rgba(0,0,0,.16)
-}
-:root[data-panel-theme="apple"][data-theme="dark"]{
-  --bg:#000;--surface:#1c1c1e;--ink:#f5f5f7;--muted:#a1a1a6;--line:rgba(255,255,255,.11);--field:#2c2c2e;
-  --stamp:#0a84ff;--stamp-soft:rgba(10,132,255,.17);--wait:#ffd60a;--wait-soft:rgba(255,159,10,.17);--bad:#ff453a;--bad-soft:rgba(255,69,58,.16);--off:#636366;--off-soft:#2c2c2e;
-  --green:#30d158;--green-soft:rgba(48,209,88,.15);--go-bg:#0a84ff;--primary:#0a84ff;--scrim:rgba(0,0,0,.48);
-  --grad:linear-gradient(135deg,#0a84ff,#007aff);--glass:rgba(28,28,30,.76);
-  --sh-sm:0 2px 12px rgba(0,0,0,.2);--sh:0 12px 36px rgba(0,0,0,.28);--sh-lg:0 26px 80px rgba(0,0,0,.56)
-}
 </style>
 </head>
 <body>
@@ -12539,22 +16152,18 @@ return function(text){
 (function initTheme(){
   // 完全跟随主反代面板：共用 localStorage.emby_proxy_dark（'1'=暗 '0'/未设置=亮，与主面板默认一致）
   var saved = 'light';
-  var panelTheme = 'nebula';
   try {
     if (localStorage.getItem('emby_proxy_dark') === '1') saved = 'dark';
-    if (localStorage.getItem('emby_proxy_theme') === 'apple') panelTheme = 'apple';
   } catch(e){}
   document.documentElement.setAttribute('data-theme', saved);
-  document.documentElement.setAttribute('data-panel-theme', panelTheme);
 })();
 // 主题跟随主面板：同源 iframe 里由父页面推送，单独打开时读同一份 localStorage
-function applyPanelTheme(dark, theme){
+function applyPanelTheme(dark){
   document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
-  document.documentElement.setAttribute('data-panel-theme', theme === 'apple' ? 'apple' : 'nebula');
 }
 window.addEventListener('message', function(ev){
   if (!ev || !ev.data || ev.data.type !== 'emby-theme') return;
-  applyPanelTheme(!!ev.data.dark, ev.data.theme);
+  applyPanelTheme(!!ev.data.dark);
 });
 
 
