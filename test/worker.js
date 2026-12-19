@@ -1929,6 +1929,153 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
   .ds-dock-item svg{width:17px;height:17px}
 }
 
+/* ============ 账户设置独立页面（浅色/深色令牌） ============ */
+    #accountModal.account-page{
+      --set-accent:#2563eb;
+      --set-page-bg:#f3f4f8;
+      --set-card:#ffffff;
+      --set-border:#e8eaf0;
+      --set-divider:#eef0f4;
+      --set-text:#111827;
+      --set-muted:#6b7280;
+      --set-chevron:#9ca3af;
+      --set-hover:#f8f9fc;
+      --set-badge-bg:#fef3c7;
+      --set-badge-text:#92400e;
+      --set-tag-bg:#eef2ff;
+      --set-tag-text:#4338ca;
+      --set-chip-bg:#eef0f6;
+      --set-code-bg:#eef0f6;
+      --set-code-text:#374151;
+      --set-btn-border:#d5d9e3;
+      --set-ok-bg:#dcfce7;
+      --set-ok-text:#166534;
+      --set-err-bg:#fee2e2;
+      --set-err-text:#b91c1c;
+      --set-switch-off:#d1d5db;
+      position:fixed; inset:0; z-index:1100; display:none; background:var(--set-page-bg); color:var(--set-text);
+      overflow-y:auto; -webkit-overflow-scrolling:touch; padding:0;
+      font-family:system-ui,-apple-system,"PingFang SC","Noto Sans SC",sans-serif;
+    }
+    body.dark #accountModal.account-page{
+      --set-accent:#3b82f6;
+      --set-page-bg:#080d18;
+      --set-card:#111a2c;
+      --set-border:rgba(148,163,184,.18);
+      --set-divider:rgba(148,163,184,.12);
+      --set-text:#e8eefc;
+      --set-muted:#9aa7bd;
+      --set-chevron:#7f8da6;
+      --set-hover:rgba(148,163,184,.08);
+      --set-badge-bg:rgba(251,191,36,.16);
+      --set-badge-text:#fbbf24;
+      --set-tag-bg:rgba(99,102,241,.18);
+      --set-tag-text:#a5b4fc;
+      --set-chip-bg:rgba(148,163,184,.14);
+      --set-code-bg:rgba(148,163,184,.16);
+      --set-code-text:#cbd5e1;
+      --set-btn-border:rgba(148,163,184,.3);
+      --set-ok-bg:rgba(34,197,94,.16);
+      --set-ok-text:#4ade80;
+      --set-err-bg:rgba(239,68,68,.16);
+      --set-err-text:#f87171;
+      --set-switch-off:#3b4659;
+    }
+    body.account-page-open{overflow:hidden}
+    body.account-page-open .topbar, body.account-page-open .ds-dock{display:none!important}
+    #accountModal .modal-box{max-width:720px; width:100%; margin:0 auto; padding:0; background:transparent!important; border:none!important; border-radius:0!important; box-shadow:none!important; animation:none!important; backdrop-filter:none!important; -webkit-backdrop-filter:none!important;}
+    #accountModal .account-page-head{position:sticky; top:0; z-index:30; margin:0; padding:max(10px, env(safe-area-inset-top)) 16px 10px; min-height:56px; box-sizing:border-box; background:var(--set-page-bg); border-bottom:1px solid var(--set-border); justify-content:space-between;}
+    #accountModal .account-head-left{display:flex; align-items:center; gap:10px; min-width:0;}
+    #accountModal .modal-head h2{font-size:18px; font-weight:700; color:var(--set-text); line-height:1.2; margin:0;}
+    #accountModal .modal-head .account-back-btn{display:inline-flex; align-items:center; justify-content:center; width:44px; height:44px; padding:0; margin-left:-8px; border:none; border-radius:12px; background:transparent; color:var(--set-text); cursor:pointer; transition:background .2s,color .2s;}
+    #accountModal .modal-head .account-back-btn:hover{background:var(--set-hover); color:var(--set-accent);}
+    #accountModal .modal-head .account-back-btn:focus-visible{outline:2px solid var(--set-accent); outline-offset:-2px;}
+    #accountModal .account-back-icon{width:22px; height:22px;}
+    #accountModal .account-head-version{background:var(--set-accent); color:#fff; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap;}
+    #accountModal .set-page{padding:4px 16px calc(40px + env(safe-area-inset-bottom)); box-sizing:border-box; width:100%;}
+    #accountSubPanel, #accountUserPanel{max-width:720px; margin:0 auto; padding:8px 16px calc(40px + env(safe-area-inset-bottom)); box-sizing:border-box; width:100%;}
+    .set-group-title{margin:20px 4px 8px; font-size:12px; font-weight:600; letter-spacing:.04em; line-height:16px; color:#5b6472;}
+    body.dark .set-group-title{color:var(--set-muted);}
+    .set-group-title:first-child{margin-top:8px;}
+    .set-group{background:var(--set-card); border:1px solid var(--set-border); border-radius:14px; overflow:visible;}
+    .set-item{position:relative;}
+    .set-item + .set-item::before{content:""; position:absolute; top:0; left:48px; right:0; height:1px; background:var(--set-divider); pointer-events:none;}
+    .set-item-head{all:unset; box-sizing:border-box; width:100%; min-height:52px; padding:10px 16px; display:flex; align-items:center; gap:12px; cursor:pointer; text-align:left; color:var(--set-text); border-radius:0;}
+    .set-item:first-child .set-item-head{border-radius:13px 13px 0 0;}
+    .set-item:last-child:not(.open) .set-item-head{border-radius:0 0 13px 13px;}
+    .set-item-head:hover{background:var(--set-hover);}
+    .set-item-head:focus-visible{outline:2px solid var(--set-accent); outline-offset:-2px;}
+    .set-item-icon{width:20px; height:20px; flex:none; display:inline-flex; align-items:center; justify-content:center; color:var(--set-muted);}
+    .set-icon-svg{width:20px; height:20px; display:block;}
+    .set-item-text{flex:1; min-width:0; display:flex; flex-direction:column; gap:1px;}
+    .set-item-title{font-size:15px; font-weight:500; line-height:20px; color:var(--set-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+    .set-item-sub{font-size:12px; line-height:16px; color:var(--set-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis;}
+    .set-chevron{width:18px; height:18px; flex:none; display:inline-flex; align-items:center; justify-content:center; color:var(--set-chevron); transition:transform .2s;}
+    .set-chevron-svg{width:18px; height:18px; display:block;}
+    .set-item.open .set-chevron{transform:rotate(90deg);}
+    .set-item-body{padding:4px 16px 16px 48px; box-sizing:border-box; font-family:inherit;}
+    .set-item:last-child .set-item-body{padding-bottom:16px; border-radius:0 0 13px 13px;}
+    .set-item-body > *:first-child{margin-top:0;}
+    .set-badge{flex:none; padding:3px 10px; border-radius:12px; background:var(--set-badge-bg); color:var(--set-badge-text); font-size:12px; font-weight:600; line-height:18px; white-space:nowrap;}
+    .set-badge[data-tone="loading"]{background:var(--set-chip-bg); color:var(--set-muted);}
+    .set-badge[data-tone="ok"]{background:var(--set-ok-bg); color:var(--set-ok-text);}
+    .set-badge[data-tone="error"]{background:var(--set-err-bg); color:var(--set-err-text);}
+    .set-tag{flex:none; padding:3px 8px; border-radius:8px; background:var(--set-tag-bg); color:var(--set-tag-text); font-size:12px; line-height:18px; font-weight:500; white-space:nowrap;}
+    .set-ver-card{background:var(--set-card); border:1px solid var(--set-border); border-radius:14px; padding:20px;}
+    .set-ver-row{display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;}
+    .set-ver-current{display:flex; align-items:center; gap:10px; min-width:0; flex-wrap:wrap;}
+    .set-ver-label{font-size:14px; color:var(--set-muted);}
+    .set-ver-pill{padding:3px 12px; border-radius:14px; background:var(--set-accent); color:#fff; font-size:14px; font-weight:600; line-height:20px;}
+    .set-ver-info{font-size:12px; color:var(--set-muted);}
+    .set-btn-secondary{min-height:44px; padding:0 16px; border-radius:12px; border:1px solid var(--set-btn-border); background:var(--set-card); color:var(--set-text); font-size:14px; font-weight:500; cursor:pointer; font-family:inherit; transition:background .2s,border-color .2s;}
+    .set-btn-secondary:hover{background:var(--set-hover);}
+    .set-btn-secondary:focus-visible{outline:2px solid var(--set-accent); outline-offset:2px;}
+    .set-ver-hr{height:1px; background:var(--set-divider); margin:16px 0;}
+    .set-ver-text{min-width:0; flex:1;}
+    .set-ver-title{font-size:15px; font-weight:500; line-height:20px; color:var(--set-text);}
+    .set-ver-sub{font-size:12px; line-height:17px; color:var(--set-muted); margin-top:2px;}
+    .set-switch{all:unset; position:relative; box-sizing:border-box; flex:none; width:48px; height:28px; border-radius:14px; background:var(--set-switch-off); padding:2px; cursor:pointer; display:flex; transition:background .2s;}
+    .set-switch::before{content:""; position:absolute; inset:-8px -6px;}
+    .set-switch::after{content:""; width:24px; height:24px; border-radius:12px; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.25); transition:transform .2s; position:relative; z-index:1;}
+    .set-switch[aria-checked="true"]{background:var(--set-accent);}
+    .set-switch[aria-checked="true"]::after{transform:translateX(20px);}
+    .set-switch:focus-visible{outline:2px solid var(--set-accent); outline-offset:2px;}
+    .set-switch[data-saving="1"]{opacity:.65; cursor:default;}
+    .set-latest-changelog{font-size:13px; color:var(--set-text);}
+    .set-changelog-ver{display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;}
+    .set-changelog-num{font-size:15px; font-weight:700; color:var(--set-text);}
+    .set-changelog-date{font-size:12px; color:var(--set-muted);}
+    .set-changelog-title{font-size:14px; font-weight:500; color:var(--set-text); margin-top:4px; line-height:21px;}
+    .set-changelog-list{margin:8px 0 0; padding-left:18px; display:flex; flex-direction:column; gap:6px; font-size:13px; line-height:21px; color:#4b5563;}
+    body.dark .set-changelog-list{color:#c2cbdc;}
+    .set-changelog-list li::marker{color:var(--set-muted);}
+    .set-changelog-list code{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; background:var(--set-code-bg); color:var(--set-code-text); padding:1px 5px; border-radius:5px; white-space:nowrap;}
+    .set-changelog-empty{font-size:13px; color:var(--set-muted); padding:4px 0;}
+    .set-ver-footer{display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:12px; flex-wrap:wrap;}
+    .set-text-btn{all:unset; box-sizing:border-box; min-height:44px; display:inline-flex; align-items:center; gap:4px; padding:0 4px; border-radius:10px; color:var(--set-accent); font-size:14px; font-weight:500; cursor:pointer; font-family:inherit;}
+    .set-text-btn:hover{opacity:.82;}
+    .set-text-btn:focus-visible{outline:2px solid var(--set-accent); outline-offset:2px;}
+    .set-history{display:inline-block; min-width:0;}
+    .set-history[open]{flex:1 0 100%;}
+    .set-history-summary{list-style:none;}
+    .set-history-summary::-webkit-details-marker{display:none;}
+    .set-history-arrow{display:inline-block; transition:transform .2s; font-size:16px; line-height:1; margin-left:2px;}
+    .set-history[open] .set-history-arrow{transform:rotate(90deg);}
+    .set-history-list{margin-top:8px; padding:12px 0 0; border-top:1px solid var(--set-divider); display:flex; flex-direction:column; gap:14px; font-size:13px; color:var(--set-muted);}
+    .set-history-item{display:flex; flex-direction:column; gap:4px;}
+    .set-history-item .set-changelog-list{margin-top:2px;}
+    .set-history-empty{font-size:13px; color:var(--set-muted);}
+    @media (max-width:480px){
+      #accountModal .modal-box{padding:0!important}
+      #accountModal .set-page{padding-left:12px; padding-right:12px;}
+      #accountSubPanel, #accountUserPanel{padding-left:12px; padding-right:12px;}
+      .set-item-head{padding:10px 12px; gap:10px;}
+      .set-item + .set-item::before{left:42px;}
+      .set-item-body{padding:4px 12px 16px 42px;}
+      .set-item-title{font-size:14.5px;}
+      .set-ver-card{padding:16px;}
+    }
+
 /* ---------- 尊重减少动效 ---------- */
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
@@ -2944,22 +3091,30 @@ function toSvg(s){
         </div>
     </div>
 
-    <div id="accountModal" class="modal-mask" style="padding:max(64px, calc(env(safe-area-inset-top) + 48px)) 16px 150px;">
-        <div class="modal-box" style="max-width:560px;">
-            <div class="modal-head">
-                <h2>${I.gear} 账户设置</h2>
-                <div style="display:flex; align-items:center; gap:8px;">
-                    <span id="topVersionBadge" style="background:var(--primary); color:#fff; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600;">v${CURRENT_VERSION}</span>
-                    <button class="close-x" onclick="closeAccountModal()" title="关闭">${I.xmark}</button>
+    <div id="accountModal" class="account-page" style="display:none;" aria-hidden="true">
+        <div class="modal-box account-page-inner">
+            <div class="modal-head account-page-head">
+                <div class="account-head-left">
+                    <button type="button" class="account-back-btn close-x set-no-tp" onclick="closeAccountModal()" title="返回" aria-label="返回节点页"><svg class="account-back-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
+                    <h2>账户设置</h2>
+                </div>
+                <div class="account-head-right">
+                    <span id="topVersionBadge" class="account-head-version">v${CURRENT_VERSION}</span>
                 </div>
             </div>
-            <div id="accountAdminPanel" style="display:flex; flex-direction:column; gap:16px;">
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                        <div style="font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;user-select:none;flex:1 1 210px;min-width:0;" onclick="tgSetSec('runtime')"><span id="setSecArr-runtime" style="font-size:11px;color:var(--text-sec);">▸</span> ${I.gear} 功能检测与 Worker 变量</div>
-                        <span id="runtimeSummaryBadge" onclick="tgSetSec('runtime')" style="font-size:11px;padding:3px 8px;border-radius:999px;background:var(--bg);border:1px solid var(--border);color:var(--text-sec);white-space:nowrap;cursor:pointer;">检测中…</span>
-                    </div>
-                    <div id="setSec-runtime" style="display:none; margin-top:10px;">
+            <div id="accountAdminPanel" class="set-page" style="display:flex; flex-direction:column;">
+                <div class="set-group-title">系统</div>
+                <div class="set-group">
+                    <div class="set-item" data-sec="runtime">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('runtime')" aria-expanded="false" aria-controls="setSec-runtime">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">功能检测与 Worker 变量</span>
+                            </span>
+                            <span id="runtimeSummaryBadge" class="set-badge" data-tone="loading">检测中…</span>
+                            <span class="set-chevron" id="setSecArr-runtime" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-runtime" class="set-item-body" style="display:none;">
                         <div style="font-size:12px;color:var(--text-sec);line-height:1.7;margin-bottom:10px;">最少只需在 Cloudflare Worker 变量里配置 <b style="color:var(--text);">ADMIN_TOKEN</b> 和 <b style="color:var(--text);">CF_API_TOKEN</b>（并绑定 DB），基础反代即可使用。其余 CF 参数可在下面填写并保存到 D1；<b style="color:var(--text);">Worker 环境变量已设置时对应输入框灰色只读</b>，面板配置不会覆盖环境变量。</div>
                         <div id="runtimeEnvChips" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;"></div>
                         <div style="font-size:13px;font-weight:600;margin:10px 0 8px;">CF 功能参数 <span style="font-weight:400;color:var(--text-sec);font-size:12px;">（环境变量优先，未设置时读取面板配置）</span></div>
@@ -2987,18 +3142,31 @@ function toSvg(s){
                         <div style="font-size:13px;font-weight:600;margin:14px 0 8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">功能与变量检测 <span id="runtimeCheckedAt" style="font-weight:400;color:var(--text-sec);font-size:11px;"></span></div>
                         <div id="capabilityResultList" style="display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--text-sec);">正在检测…</div>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('notice')"><span id="setSecArr-notice" style="font-size:11px; color:var(--text-sec);">▸</span>  公告</div>
-                    <div id="setSec-notice" style="display:none; margin-top:10px;">
+                    </div>
+                    <div class="set-item" data-sec="notice">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('notice')" aria-expanded="false" aria-controls="setSec-notice">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m3 11 18-5v12L3 14v-3z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">公告</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-notice" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-notice" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">单条公告：发布新公告自动覆盖旧公告。子管理员与订阅用户<b style="color:var(--primary);">每次进入面板都会看到</b>，需等待 3 秒后才可关闭。留空保存即清除公告。</div>
                         <textarea id="noticeText" rows="3" placeholder="填写公告内容，支持换行…" style="width:100%; padding:10px 12px; border:1px solid var(--border); border-radius:8px; background:var(--card); font-size:13px; box-sizing:border-box; resize:vertical; margin-bottom:10px;"></textarea>
                         <button class="btn-submit" onclick="saveNotice()" style="width:100%;">${I.check} 发布公告</button>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('logo')"><span id="setSecArr-logo" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.tv} 更换头像（左上角图标 / 登录页 / 浏览器标签）</div>
-                    <div id="setSec-logo" style="display:none; margin-top:10px;">
+                    </div>
+                    <div class="set-item" data-sec="logo">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('logo')" aria-expanded="false" aria-controls="setSec-logo">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">更换头像</span>
+                                <span class="set-item-sub">左上角图标 / 登录页 / 浏览器标签</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-logo" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-logo" class="set-item-body" style="display:none;">
                     <div style="display:flex; align-items:center; gap:14px; margin-bottom:12px;">
                         <img id="logoPreview" src="${EMBY_LOGO}" alt="头像预览" style="width:56px;height:56px;border-radius:14px;object-fit:cover;border:1px solid var(--border);background:var(--card);flex-shrink:0;">
                         <div style="flex:1; display:flex; flex-direction:column; gap:8px; min-width:0;">
@@ -3012,18 +3180,75 @@ function toSvg(s){
                     </div>
                     <div style="font-size:12px; color:var(--text-sec);">${I.warn} 上传图片会自动压缩到 256px 以内再保存；保存后左上角、登录页与浏览器标签图标（favicon）同步生效。</div>
                     </div>
+                    </div>
                 </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('pass')"><span id="setSecArr-pass" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.pencil} 修改登录密码</div>
-                    <div id="setSec-pass" style="display:none; margin-top:10px;">
+                <div class="set-group-title">账号与安全</div>
+                <div class="set-group">
+                    <div class="set-item" data-sec="pass">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('pass')" aria-expanded="false" aria-controls="setSec-pass">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">修改登录密码</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-pass" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-pass" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">${I.warn} Worker 变量 ADMIN_TOKEN 为最高权限，永久有效；此处修改的密码仅对网页生效。</div>
                         <input type="password" id="newAdminPass" placeholder="输入新密码 (至少 4 位)" style="width:100%; margin-bottom:10px;">
                         <button class="btn-submit" onclick="saveAdminPass()" style="width:100%;">${I.check} 保存新密码</button>
                     </div>
+                    </div>
+                    <div class="set-item" data-sec="security">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('security')" aria-expanded="false" aria-controls="setSec-security">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">安全</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-security" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-security" class="set-item-body" style="display:none;">
+                        <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer; margin-bottom:8px;">
+                            <input type="checkbox" id="bareProxyChk" class="ip-checkbox" checked> 允许裸域名直连代理（如 /https:// 开头的路径直连任意网站）
+                        </label>
+                        <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">关闭后将拒绝所有「/域名/任意URL」式裸访问，仅允许已配置的节点前缀访问（反代 Token 开启时仍按 /密钥/节点后缀 工作）；不影响任何节点（含后端推流地址与线路不同的服）的正常访问。</div>
+                        <button class="btn-submit" onclick="saveSecuritySettings()" style="width:100%;">${I.check} 保存安全设置</button>
+                    </div>
+                    </div>
+                    <div class="set-item" data-sec="token">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('token')" aria-expanded="false" aria-controls="setSec-token">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">反代 Token</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-token" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-token" class="set-item-body" style="display:none;">
+                        <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">${I.warn} 开启后所有节点链接需带 <b style="color:var(--primary);">/密钥/</b> 前缀才可反代；不带前缀的访问会跳转 /catch 并记录来访 IP（记录存 D1，不占 KV 额度）。</div>
+                        <div style="display:flex; align-items:center; gap:10px; margin-bottom:10px;">
+                            <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:13px;">
+                                <input type="checkbox" id="ptOn" class="ip-checkbox"> 开启
+                            </label>
+                        </div>
+                        <div style="display:flex; gap:8px; margin-bottom:12px;">
+                            <input type="text" id="ptKey" placeholder="自定义密钥（3-32 位字母数字，如 lhazkj）" style="flex:1;">
+                            <button class="btn-submit" onclick="saveProxyToken()" style="white-space:nowrap;">${I.check} 保存</button>
+                        </div>
+                        <div style="font-size:13px; font-weight:600; margin-bottom:8px;">来访记录 IP <span style="font-weight:400; color:var(--text-sec);">（仅管理员）</span></div>
+                        <div id="ptHits" style="font-size:12px; color:var(--text-sec);">加载中…</div>
+                    </div>
+                    </div>
                 </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('users'); loadUsers();"><span id="setSecArr-users" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.robot} 用户管理</div>
-                    <div id="setSec-users" style="display:none; margin-top:10px;">
+                <div class="set-group-title">用户</div>
+                <div class="set-group">
+                    <div class="set-item" data-sec="users">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('users'); loadUsers();" aria-expanded="false" aria-controls="setSec-users">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">用户管理</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-users" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-users" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">每个用户有自己的<b style="color:var(--primary);">登录密码</b>和<b style="color:var(--primary);">专属后缀</b>：用户登录后只能增删改自己的节点，链接形如 <b style="color:var(--primary);">/专属后缀/节点名</b>，看不到别人的节点。</div>
                         <div id="userList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"><span style="color:var(--text-sec);font-size:12px;">加载中…</span></div>
                         <div style="font-size:13px; font-weight:600; margin-bottom:8px;">新建用户</div>
@@ -3038,62 +3263,123 @@ function toSvg(s){
                         </div>
                         <button class="btn-submit" onclick="createUser()" style="width:100%;">${I.plus} 创建用户</button>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('subadmin')"><span id="setSecArr-subadmin" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.crown} 子管理员用户区</div>
-                    <div id="setSec-subadmin" style="display:none; margin-top:10px;">
+                    </div>
+                    <div class="set-item" data-sec="subadmin">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('subadmin')" aria-expanded="false" aria-controls="setSec-subadmin">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z"/><path d="M5 21h14"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">子管理员用户区</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-subadmin" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-subadmin" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">${I.warn} 子管理员密码可登录网页，可<b style="color:var(--primary);">查看节点</b>、<b style="color:var(--primary);">审核（通过/拒绝）用户的节点添加申请</b>并<b style="color:var(--primary);">直接添加节点</b>；但不能编辑/删除现有节点、测速、DNS 及任何其他管理操作。子管理员直接添加节点会记入「成员添加节点记录」。</div>
                         <div id="subadminStatus" style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">加载中…</div>
                         <input type="password" id="newSubadminPass" placeholder="输入新子管理员密码 (至少 4 位，留空保存为清除)" style="width:100%; margin-bottom:10px;">
                         <button class="btn-submit" onclick="saveSubadminPass()" style="width:100%;">${I.check} 保存子管理员密码</button>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('token')"><span id="setSecArr-token" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.robot} 反代 Token</div>
-                    <div id="setSec-token" style="display:none; margin-top:10px;">
-                        <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">${I.warn} 开启后所有节点链接需带 <b style="color:var(--primary);">/密钥/</b> 前缀才可反代；不带前缀的访问会跳转 /catch 并记录来访 IP（记录存 D1，不占 KV 额度）。</div>
-                        <div style="display:flex; align-items:center; gap:10px; margin-bottom:10px;">
-                            <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:13px;">
-                                <input type="checkbox" id="ptOn" class="ip-checkbox"> 开启
-                            </label>
-                        </div>
-                        <div style="display:flex; gap:8px; margin-bottom:12px;">
-                            <input type="text" id="ptKey" placeholder="自定义密钥（3-32 位字母数字，如 lhazkj）" style="flex:1;">
-                            <button class="btn-submit" onclick="saveProxyToken()" style="white-space:nowrap;">${I.check} 保存</button>
-                        </div>
-                        <div style="font-size:13px; font-weight:600; margin-bottom:8px;">来访记录 IP <span style="font-weight:400; color:var(--text-sec);">（仅管理员）</span></div>
-                        <div id="ptHits" style="font-size:12px; color:var(--text-sec);">加载中…</div>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('audit')"><span id="setSecArr-audit" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.spy} 申请记录 <span style="font-weight:400; color:var(--text-sec); font-size:12px;">（近 7 天，仅管理员）</span></div>
-                    <div id="setSec-audit" style="display:none; margin-top:10px;">
+                    <div class="set-item" data-sec="subuser">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('subuser')" aria-expanded="false" aria-controls="setSec-subuser">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">订阅用户管理</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-subuser" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-subuser" class="set-item-body" style="display:none;">
+                        <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">订阅者密码可进入网页，默认只能查看节点。勾选<b style="color:var(--primary);">「可添加节点」</b>后，该订阅用户可直接添加节点（无需审核，添加时自动记录其 IP 与设备）；未勾选则看不到添加节点按钮。订阅用户始终不能查看源站线路、编辑或删除节点。</div>
+                        <div id="subList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"></div>
+                        <div style="display:flex; gap:8px;">
+                            <input type="text" id="newSubPass" placeholder="输入新订阅者密码" style="flex:1;">
+                            <button class="btn-submit" onclick="addSubscriber()" style="white-space:nowrap;">${I.plus} 添加</button>
+                        </div>
+                    </div>
+                    </div>
+                    <div class="set-item" data-sec="embyusers">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('embyusers'); loadEmbyUsers();" aria-expanded="false" aria-controls="setSec-embyusers">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">Emby 子用户</span>
+                                <span class="set-item-sub">独立账号体系</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-embyusers" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-embyusers" class="set-item-body" style="display:none;">
+                            <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">和上面的面板用户<b style="color:var(--primary);">完全分开</b>：这里只用于 Emby 播放器登录，独立登录名和密码，不占用面板用户，也不影响面板账号。每个子用户<b style="color:var(--primary);">可绑定一个或多个节点</b>，只在这些节点生效；未勾选的节点登录会被拒绝。</div>
+                            <div id="embyUserList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"><span style="color:var(--text-sec);font-size:12px;">点击标题展开加载…</span></div>
+                            <div style="font-size:13px; font-weight:600; margin-bottom:8px;">新建 Emby 子用户</div>
+                            <div id="embyNodePicker" style="position:relative; margin-bottom:8px;">
+                                <div id="embyNodeTrigger" onclick="toggleEmbyNodePicker(event)" style="min-height:42px; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); cursor:pointer; display:flex; align-items:center; gap:8px;">
+                                    <div id="embyNodeChips" style="display:flex; flex-wrap:wrap; gap:4px; flex:1; min-width:0;"><span style="color:var(--text-sec);font-size:13px;">请选择所属节点（可多选）</span></div>
+                                    <span style="color:var(--text-sec);font-size:12px;flex:none;">▾</span>
+                                </div>
+                                <div id="embyNodePanel" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 6px); z-index:30; background:var(--card,#fff); border:1px solid var(--border); border-radius:10px; box-shadow:0 14px 36px rgba(0,0,0,.18); padding:8px;">
+                                    <input id="embyNodeSearch" type="text" placeholder="搜索节点备注或后缀..." oninput="renderEmbyNodeOptions()" style="width:100%; box-sizing:border-box; padding:9px 11px; border:1px solid var(--border); border-radius:7px; background:var(--bg); color:var(--text); font-size:13px;">
+                                    <div id="embyNodeOptions" style="max-height:220px; overflow-y:auto; margin-top:6px;"></div>
+                                    <div style="display:flex; gap:6px; margin-top:6px;">
+                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="selectAllEmbyNodes()">全选</button>
+                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="clearEmbyNodes()">清空</button>
+                                        <button type="button" class="btn-submit" style="flex:1.2; font-size:12px; padding:7px 8px;" onclick="closeEmbyNodePicker()">完成</button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                                <input type="text" id="newEmbyName" placeholder="备注名（可选，如 朋友A）" style="flex:1; min-width:130px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                                <input type="text" id="newEmbyUsername" placeholder="Emby 登录名（3-24位小写字母/数字/-/_）" style="flex:1.5; min-width:200px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+                                <input type="text" id="newEmbyPass" placeholder="Emby 密码（6位以上）" style="flex:1.4; min-width:170px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
+                                <button type="button" class="btn-ghost" onclick="document.getElementById('newEmbyPass').value = genUserPw()" style="white-space:nowrap;">随机生成</button>
+                            </div>
+                            <button class="btn-submit" onclick="createEmbyUser()" style="width:100%;">+ 创建 Emby 子用户</button>
+                            </div>
+                    </div>
+                    <div class="set-item" data-sec="audit">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('audit')" aria-expanded="false" aria-controls="setSec-audit">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">申请记录</span>
+                                <span class="set-item-sub">近 7 天</span>
+                            </span>
+                            <span class="set-tag">仅管理员</span>
+                            <span class="set-chevron" id="setSecArr-audit" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-audit" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">${I.warn} 节点添加申请自动记录提交人 IP 与设备，保留 7 天；可按<b style="color:var(--primary);">节点名字或线路地址</b>搜索，锁定乱加的人后到「IP 访问控制」里封禁。</div>
                         <input type="text" id="auditReqQ" placeholder="搜索节点名字或线路地址…" oninput="auditReqSearch(this.value)" style="width:100%; margin-bottom:10px;">
                         <div id="auditReqList" style="display:flex; flex-direction:column; gap:8px; font-size:12px; color:var(--text-sec);">加载中…</div>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('adminlog')"><span id="setSecArr-adminlog" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.crown} 成员添加节点记录 <span style="font-weight:400; color:var(--text-sec); font-size:12px;">（近 7 天，仅管理员）</span></div>
-                    <div id="setSec-adminlog" style="display:none; margin-top:10px;">
+                    </div>
+                    <div class="set-item" data-sec="adminlog">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('adminlog')" aria-expanded="false" aria-controls="setSec-adminlog">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">成员添加节点记录</span>
+                                <span class="set-item-sub">近 7 天</span>
+                            </span>
+                            <span class="set-tag">仅管理员</span>
+                            <span class="set-chevron" id="setSecArr-adminlog" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-adminlog" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">${I.warn} 子管理员与<b style="color:var(--primary);">已开通添加权限的订阅用户</b>直接添加节点时会自动记录其 IP 与设备，保留 7 天；可按<b style="color:var(--primary);">节点名字、线路地址或前缀</b>搜索，锁定乱加的人后可一键封禁。</div>
                         <input type="text" id="adminLogQ" placeholder="搜索节点名字 / 线路地址 / 前缀…" oninput="adminLogSearch(this.value)" style="width:100%; margin-bottom:10px;">
                         <div id="adminLogList" style="display:flex; flex-direction:column; gap:8px; font-size:12px; color:var(--text-sec);">加载中…</div>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('security')"><span id="setSecArr-security" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.spy} 安全</div>
-                    <div id="setSec-security" style="display:none; margin-top:10px;">
-                        <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer; margin-bottom:8px;">
-                            <input type="checkbox" id="bareProxyChk" class="ip-checkbox" checked> 允许裸域名直连代理（如 /https:// 开头的路径直连任意网站）
-                        </label>
-                        <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">关闭后将拒绝所有「/域名/任意URL」式裸访问，仅允许已配置的节点前缀访问（反代 Token 开启时仍按 /密钥/节点后缀 工作）；不影响任何节点（含后端推流地址与线路不同的服）的正常访问。</div>
-                        <button class="btn-submit" onclick="saveSecuritySettings()" style="width:100%;">${I.check} 保存安全设置</button>
                     </div>
                 </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('notify')"><span id="setSecArr-notify" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.bulb} 保号通知（Bark / Telegram / Server酱 / 钉钉）</div>
-                    <div id="setSec-notify" style="display:none; margin-top:10px;">
+                <div class="set-group-title">通知</div>
+                <div class="set-group">
+                    <div class="set-item" data-sec="notify">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('notify')" aria-expanded="false" aria-controls="setSec-notify">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">保号通知</span>
+                                <span class="set-item-sub">Bark / Telegram / Server酱 / 钉钉</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-notify" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-notify" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">${I.warn} 节点超观看下限未观看时每日推送一次；测试按钮可立即验证。</div>
                         <div style="display:flex; gap:14px; margin-bottom:10px;">
                             <label style="display:flex; align-items:center; gap:6px; font-size:13px;"><input type="checkbox" id="barkNotify" class="ip-checkbox"> Bark</label>
@@ -3127,11 +3413,17 @@ function toSvg(s){
                             <button class="btn-ghost" onclick="testNotifyFn('dingtalk')">测试钉钉</button>
                         </div>
                     </div>
-                </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('tggroup')"><span id="setSecArr-tggroup" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.robot} TG 群机器人日报（独立 Bot）</div>
-                    <div id="setSec-tggroup" style="display:none; margin-top:10px;">
+                    </div>
+                    <div class="set-item" data-sec="tggroup">
+                        <button type="button" class="set-item-head set-no-tp" onclick="tgSetSec('tggroup')" aria-expanded="false" aria-controls="setSec-tggroup">
+                            <span class="set-item-icon" aria-hidden="true"><svg class="set-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg></span>
+                            <span class="set-item-text">
+                                <span class="set-item-title">TG 群机器人日报</span>
+                                <span class="set-item-sub">独立 Bot</span>
+                            </span>
+                            <span class="set-chevron" id="setSecArr-tggroup" aria-hidden="true"><svg class="set-chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="m9 18 6-6-6-6"/></svg></span>
+                        </button>
+                        <div id="setSec-tggroup" class="set-item-body" style="display:none;">
                         <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px;">${I.bulb} 独立于保号通知的群机器人：每天定时推送当天<b style="color:var(--primary);">节点播放 TOP10</b>（显示节点备注名）、<b style="color:var(--primary);">播放器前五</b>、<b style="color:var(--primary);">地区前五</b>（国内精确到省份/国外到国家）；检测到<b style="color:var(--primary);">新版本</b>时也会在群里通知。</div>
                         <label style="display:flex; align-items:center; gap:6px; font-size:13px; margin-bottom:8px;"><input type="checkbox" id="tgGroupEnabled" class="ip-checkbox"> 启用日报</label>
                         <input type="text" id="tgGroupBotToken" placeholder="群 Bot Token（@BotFather 获取，留空不修改）" style="width:100%; margin-bottom:8px;">
@@ -3143,73 +3435,35 @@ function toSvg(s){
                             <button class="btn-ghost" onclick="sendTgGroupReport()">一键发送日报</button>
                         </div>
                     </div>
-                </div>
-                <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('subuser')"><span id="setSecArr-subuser" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.robot} 订阅用户管理</div>
-                    <div id="setSec-subuser" style="display:none; margin-top:10px;">
-                        <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">订阅者密码可进入网页，默认只能查看节点。勾选<b style="color:var(--primary);">「可添加节点」</b>后，该订阅用户可直接添加节点（无需审核，添加时自动记录其 IP 与设备）；未勾选则看不到添加节点按钮。订阅用户始终不能查看源站线路、编辑或删除节点。</div>
-                        <div id="subList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"></div>
-                        <div style="display:flex; gap:8px;">
-                            <input type="text" id="newSubPass" placeholder="输入新订阅者密码" style="flex:1;">
-                            <button class="btn-submit" onclick="addSubscriber()" style="white-space:nowrap;">${I.plus} 添加</button>
-                        </div>
                     </div>
                 </div>
-<div style="background:rgba(120,120,120,0.05); border:1px solid var(--border); border-radius:10px; padding:14px;">
-                            <div style="font-size:14px; font-weight:600; cursor:pointer; display:flex; align-items:center; gap:6px; user-select:none;" onclick="tgSetSec('embyusers'); loadEmbyUsers();"><span id="setSecArr-embyusers" style="font-size:11px; color:var(--text-sec);">▸</span> ${I.users} Emby 子用户（独立）</div>
-                            <div id="setSec-embyusers" style="display:none; margin-top:10px;">
-                            <div style="font-size:12px; color:var(--text-sec); margin-bottom:10px; line-height:1.7;">和上面的面板用户<b style="color:var(--primary);">完全分开</b>：这里只用于 Emby 播放器登录，独立登录名和密码，不占用面板用户，也不影响面板账号。每个子用户<b style="color:var(--primary);">可绑定一个或多个节点</b>，只在这些节点生效；未勾选的节点登录会被拒绝。</div>
-                            <div id="embyUserList" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"><span style="color:var(--text-sec);font-size:12px;">点击标题展开加载…</span></div>
-                            <div style="font-size:13px; font-weight:600; margin-bottom:8px;">新建 Emby 子用户</div>
-                            <div id="embyNodePicker" style="position:relative; margin-bottom:8px;">
-                                <div id="embyNodeTrigger" onclick="toggleEmbyNodePicker(event)" style="min-height:42px; padding:8px 12px; border:1px solid var(--border); border-radius:8px; background:var(--bg); cursor:pointer; display:flex; align-items:center; gap:8px;">
-                                    <div id="embyNodeChips" style="display:flex; flex-wrap:wrap; gap:4px; flex:1; min-width:0;"><span style="color:var(--text-sec);font-size:13px;">请选择所属节点（可多选）</span></div>
-                                    <span style="color:var(--text-sec);font-size:12px;flex:none;">▾</span>
-                                </div>
-                                <div id="embyNodePanel" style="display:none; position:absolute; left:0; right:0; top:calc(100% + 6px); z-index:30; background:var(--card,#fff); border:1px solid var(--border); border-radius:10px; box-shadow:0 14px 36px rgba(0,0,0,.18); padding:8px;">
-                                    <input id="embyNodeSearch" type="text" placeholder="搜索节点备注或后缀..." oninput="renderEmbyNodeOptions()" style="width:100%; box-sizing:border-box; padding:9px 11px; border:1px solid var(--border); border-radius:7px; background:var(--bg); color:var(--text); font-size:13px;">
-                                    <div id="embyNodeOptions" style="max-height:220px; overflow-y:auto; margin-top:6px;"></div>
-                                    <div style="display:flex; gap:6px; margin-top:6px;">
-                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="selectAllEmbyNodes()">全选</button>
-                                        <button type="button" class="btn-ghost" style="flex:1; font-size:12px; padding:7px 8px;" onclick="clearEmbyNodes()">清空</button>
-                                        <button type="button" class="btn-submit" style="flex:1.2; font-size:12px; padding:7px 8px;" onclick="closeEmbyNodePicker()">完成</button>
-                                    </div>
-                                </div>
-                            </div>
-                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-                                <input type="text" id="newEmbyName" placeholder="备注名（可选，如 朋友A）" style="flex:1; min-width:130px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
-                                <input type="text" id="newEmbyUsername" placeholder="Emby 登录名（3-24位小写字母/数字/-/_）" style="flex:1.5; min-width:200px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
-                            </div>
-                            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-                                <input type="text" id="newEmbyPass" placeholder="Emby 密码（6位以上）" style="flex:1.4; min-width:170px; padding:10px 14px; border:1px solid var(--border); border-radius:8px; background:var(--bg);">
-                                <button type="button" class="btn-ghost" onclick="document.getElementById('newEmbyPass').value = genUserPw()" style="white-space:nowrap;">随机生成</button>
-                            </div>
-                            <button class="btn-submit" onclick="createEmbyUser()" style="width:100%;">+ 创建 Emby 子用户</button>
-                            </div>
+                <div class="set-group-title">版本</div>
+                <div class="set-ver-card">
+                    <div class="set-ver-row">
+                        <div class="set-ver-current">
+                            <span class="set-ver-label">当前版本</span>
+                            <span id="curVersionBadge" class="set-ver-pill">v${CURRENT_VERSION}</span>
+                            <span id="latestVersionInfo" class="set-ver-info"></span>
                         </div>
-                                        <div style="background:var(--bg-soft); border:1px solid var(--border); border-radius:14px; padding:14px;">
-                    <div style="font-size:14px; font-weight:600; margin-bottom:10px;">${I.rocket} 版本</div>
-                    <div style="display:flex; align-items:center; gap:8px; margin-bottom:10px; flex-wrap:wrap;">
-                        <span style="font-size:13px;">当前版本：</span>
-                        <span id="curVersionBadge" style="background:var(--primary); color:#fff; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:600;">v${CURRENT_VERSION}</span>
-                        <span id="latestVersionInfo" style="font-size:12px; color:var(--text-sec);"></span>
+                        <button type="button" class="set-btn-secondary set-no-tp" onclick="checkForUpdates(true)">检查更新</button>
                     </div>
-                    <div style="display:flex; align-items:center; gap:8px; margin-bottom:12px;">
-                        <label style="display:flex; align-items:center; gap:6px; font-size:13px; cursor:pointer;">
-                            <input type="checkbox" id="updateNotifyChk" class="ip-checkbox"> 开启更新提醒（检测到新版本时弹窗提示）
-                        </label>
-                        <button class="btn-ghost" onclick="saveUpdateNotify()" style="padding:6px 12px; font-size:12px;">保存</button>
+                    <div class="set-ver-hr"></div>
+                    <div class="set-ver-row">
+                        <div class="set-ver-text">
+                            <div class="set-ver-title">更新提醒</div>
+                            <div class="set-ver-sub">检测到新版本时弹窗提示，切换后自动保存</div>
+                        </div>
+                        <button type="button" class="set-switch set-no-tp" id="updateNotifyChk" role="switch" aria-checked="false" aria-label="开启更新提醒" onclick="saveUpdateNotify()"></button>
                     </div>
-                    <div style="font-size:13px; font-weight:600; margin-bottom:6px;">${I.rocket} 最新更新内容</div>
-                    <div id="latestChangelog" style="font-size:12px; color:var(--text-sec); margin-bottom:12px; line-height:1.8;">加载中…</div>
-                    <div style="display:flex; gap:8px; margin-bottom:12px;">
-                        <button class="btn-submit" onclick="checkForUpdates(true)" style="flex:1;">${I.search} 检查更新</button>
-                        <button class="btn-ghost" onclick="manualUpdateFlow()" style="flex:1;">${I.rocket} 立即更新</button>
+                    <div class="set-ver-hr"></div>
+                    <div id="latestChangelog" class="set-latest-changelog">加载中…</div>
+                    <div class="set-ver-footer">
+                        <button type="button" class="set-text-btn set-no-tp" onclick="manualUpdateFlow()">立即更新</button>
+                        <details class="set-history">
+                            <summary class="set-text-btn set-history-summary"><span>查看历史版本</span><span class="set-history-arrow" aria-hidden="true">›</span></summary>
+                            <div id="historyChangelog" class="set-history-list">加载中…</div>
+                        </details>
                     </div>
-                    <details style="font-size:12px; color:var(--text-sec);">
-                        <summary style="cursor:pointer; font-weight:600;">${I.lines} 历史更新内容</summary>
-                        <div id="historyChangelog" style="margin-top:8px; line-height:1.8;">加载中…</div>
-                    </details>
                 </div>
             </div>
             <div id="accountSubPanel" style="display:none; text-align:center; padding:20px 0; color:var(--text-sec); font-size:14px;">
@@ -5301,10 +5555,17 @@ function toSvg(s){
                 showToast('已恢复默认头像');
             } else alert('恢复失败：' + (data.error || ''));
         }
-        function openAccountModal() {
+        function openAccountModal(fromHistory) {
             barkSoundDirty = false;
             const modal = document.getElementById('accountModal');
+            if (!modal) return;
             modal.style.display = 'block';
+            modal.setAttribute('aria-hidden', 'false');
+            modal.scrollTop = 0;
+            document.body.classList.add('account-page-open');
+            if (!fromHistory && location.hash !== '#/settings') {
+                try { history.pushState({ accountPage: true }, '', '#/settings'); } catch (e) { location.hash = '#/settings'; }
+            }
             const sp = document.getElementById('accountSubPanel');
             if (window.ROLE === 'sub') {
                 document.getElementById('accountAdminPanel').style.display = 'none';
@@ -5318,6 +5579,8 @@ function toSvg(s){
                 const up = document.getElementById('accountUserPanel');
                 if (up) { up.style.display = 'flex'; refreshUserInfo(); }
             } else {
+                const up = document.getElementById('accountUserPanel');
+                if (up) up.style.display = 'none';
                 document.getElementById('accountAdminPanel').style.display = 'flex';
                 if (sp) sp.style.display = 'none';
                 loadSubscribers();
@@ -5333,9 +5596,28 @@ function toSvg(s){
                 runCapabilityCheck(false);
             }
         }
-        function closeAccountModal() {
-            document.getElementById('accountModal').style.display = 'none';
+        function closeAccountModal(fromHistory) {
+            const modal = document.getElementById('accountModal');
+            if (!modal) return;
+            modal.style.display = 'none';
+            modal.setAttribute('aria-hidden', 'true');
+            document.body.classList.remove('account-page-open');
+            if (!fromHistory && location.hash === '#/settings') {
+                if (history.state && history.state.accountPage) history.back();
+                else {
+                    try { history.replaceState(null, '', location.pathname + location.search); }
+                    catch (e) { location.hash = ''; }
+                }
+            }
         }
+        window.addEventListener('popstate', function() {
+            const pageOpen = document.body.classList.contains('account-page-open');
+            if (location.hash === '#/settings' && !pageOpen) openAccountModal(true);
+            else if (location.hash !== '#/settings' && pageOpen) closeAccountModal(true);
+        });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && document.body.classList.contains('account-page-open')) closeAccountModal();
+        });
         let PT = { enabled: false, key: '' };
         function entryUrl(prefix) {
             return 'https://' + window.location.host + '/' + (PT.enabled ? PT.key + '/' : '') + prefix;
@@ -5794,7 +6076,7 @@ function toSvg(s){
             const btn = document.getElementById('rtDetectBtn');
             const badge = document.getElementById('runtimeSummaryBadge');
             if (btn) { btn.disabled = true; btn.textContent = '检测中…'; }
-            if (badge) { badge.textContent = '检测中…'; badge.style.color = 'var(--text-sec)'; }
+            if (badge) { badge.textContent = '检测中…'; badge.dataset.tone = 'loading'; }
             list.innerHTML = '<div style="padding:10px;border:1px dashed var(--border);border-radius:10px;">正在只读检测环境变量与 CF 权限，不会修改配置或发送通知…</div>';
             try {
                 const res = await fetch('/api/runtime-config/detect', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
@@ -5806,7 +6088,7 @@ function toSvg(s){
                 const badCount = features.filter(function(f) { return f.status !== 'ok' && f.status !== 'pending'; }).length;
                 if (badge) {
                     badge.textContent = badCount ? (badCount + ' 项待处理') : (pendingCount ? ('可用 ' + okCount + ' 项') : ('全部可用 · ' + okCount + ' 项'));
-                    badge.style.color = badCount ? '#ff9f0a' : '#34c759';
+                    badge.dataset.tone = badCount ? 'warn' : (pendingCount ? 'loading' : 'ok');
                 }
                 const timeEl = document.getElementById('runtimeCheckedAt');
                 if (timeEl) timeEl.textContent = d.checkedAt ? ('上次检测：' + String(d.checkedAt).replace('T', ' ').slice(0, 19)) : '';
@@ -5837,7 +6119,7 @@ function toSvg(s){
                         '<div style="color:var(--text-sec);font-size:12px;line-height:1.6;margin-top:5px;word-break:break-word;">' + escHtml(f.summary || '') + '</div>' + workerHint + needs + missing + '</div>';
                 }).join('');
             } catch (e) {
-                if (badge) { badge.textContent = '检测失败'; badge.style.color = '#ff3b30'; }
+                if (badge) { badge.textContent = '检测失败'; badge.dataset.tone = 'error'; }
                 list.innerHTML = '<div style="padding:10px;color:#ff3b30;">检测失败：' + escHtml(e.message || '未知错误') + '</div>';
             } finally {
                 if (btn) { btn.disabled = false; btn.textContent = '重新检测'; }
@@ -5872,8 +6154,10 @@ function toSvg(s){
             if (!b) return;
             const open = b.style.display !== 'none';
             b.style.display = open ? 'none' : '';
-            const arr = document.getElementById('setSecArr-' + id);
-            if (arr) arr.textContent = open ? '▸' : '▾';
+            const item = b.closest ? b.closest('.set-item') : null;
+            if (item) item.classList.toggle('open', !open);
+            const ctrl = item && item.querySelector('.set-item-head');
+            if (ctrl) ctrl.setAttribute('aria-expanded', String(!open));
         }
         // 一键封禁:把申请记录的 IP 加入最高黑名单(仅管理员;子管理员审核时无此能力)
         async function blockIp(ip) {
@@ -6284,6 +6568,7 @@ async function embyUserApi(body) {
             if (window.ROLE === 'sub' || window.ROLE === 'subadmin') applySubMode();
             else if (window.ROLE === 'user') applyUserMode();
             checkNotice();
+            if (location.hash === '#/settings') openAccountModal(true);
         }
         function applySubMode() {
             document.querySelectorAll('.admin-only').forEach(el => el.style.display = 'none');
@@ -7017,6 +7302,19 @@ async function embyUserApi(body) {
             } catch (e) { console.log("拉取更新内容失败:", e); return null; }
         }
 
+        function fmtChangelogText(text) {
+            const safe = escHtml(String(text == null ? '' : text));
+            const re = /(X-Forwarded-Host|302 Location|\\b(?:302|522|521|525|500|404|206|403|401|200)\\b|https?:\\/\\/[^\\s<，。；;]+|\\/api\\/[A-Za-z0-9_\\-/]+)/g;
+            return safe.replace(re, function(m) { return '<code>' + m + '</code>'; });
+        }
+        function renderChangelogBlock(v) {
+            const items = (v && v.items) || [];
+            let html = '<div class="set-changelog-ver"><span class="set-changelog-num">v' + escHtml(v.version || '') + '</span><span class="set-changelog-date">' + escHtml(v.date || '') + '</span></div>';
+            if (v && v.title) html += '<div class="set-changelog-title">' + escHtml(v.title) + '</div>';
+            if (items.length) html += '<ul class="set-changelog-list">' + items.map(function(i) { return '<li>' + fmtChangelogText(i) + '</li>'; }).join('') + '</ul>';
+            else html += '<div class="set-changelog-empty">暂无详细更新内容</div>';
+            return html;
+        }
         async function loadVersionPanel() {
             try {
                 const res = await fetch('/api/version');
@@ -7024,17 +7322,17 @@ async function embyUserApi(body) {
                 if (data.success) {
                     const badge = document.getElementById('curVersionBadge');
                     if (badge) badge.textContent = 'v' + data.version;
-                    const chk = document.getElementById('updateNotifyChk');
-                    if (chk) chk.checked = !!data.updateNotify;
+                    const sw = document.getElementById('updateNotifyChk');
+                    if (sw) sw.setAttribute('aria-checked', String(!!data.updateNotify));
                 }
             } catch (e) {}
             const cl = await loadChangelog();
             if (cl && cl.versions && cl.versions.length) {
                 const latest = cl.versions[0];
                 const lc = document.getElementById('latestChangelog');
-                if (lc) lc.innerHTML = '<div style="font-weight:600; color:var(--text);">v' + escHtml(latest.version) + ' · ' + escHtml(latest.date || '') + (latest.title ? ' · ' + escHtml(latest.title) : '') + '</div>' + (latest.items || []).map(i => '· ' + escHtml(i)).join('<br>');
+                if (lc) lc.innerHTML = renderChangelogBlock(latest);
                 const hc = document.getElementById('historyChangelog');
-                if (hc) hc.innerHTML = cl.versions.slice(1).map(v => '<div style="margin-bottom:10px;"><span style="font-weight:600;">v' + escHtml(v.version) + '</span> <span style="color:var(--text-sec);">(' + escHtml(v.date || '') + ')</span>' + (v.title ? ' ' + escHtml(v.title) : '') + '<br>' + (v.items || []).map(i => '&nbsp;&nbsp;· ' + escHtml(i)).join('<br>') + '</div>').join('') || '暂无更多历史记录';
+                if (hc) hc.innerHTML = cl.versions.slice(1).map(function(v) { return '<div class="set-history-item">' + renderChangelogBlock(v) + '</div>'; }).join('') || '<div class="set-history-empty">暂无更多历史记录</div>';
             } else {
                 const lc = document.getElementById('latestChangelog');
                 if (lc) lc.textContent = '暂无更新内容';
@@ -7042,14 +7340,22 @@ async function embyUserApi(body) {
         }
 
         async function saveUpdateNotify() {
-            const chk = document.getElementById('updateNotifyChk');
-            const on = chk ? chk.checked : true;
+            const sw = document.getElementById('updateNotifyChk');
+            if (!sw || sw.dataset.saving === '1') return;
+            const on = sw.getAttribute('aria-checked') !== 'true';
+            sw.setAttribute('aria-checked', String(on));
+            sw.dataset.saving = '1';
             try {
                 const res = await fetch('/api/account', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ updateNotify: on }) });
                 const data = await res.json();
                 if (data.success) showToast(on ? '更新提醒已开启' : '更新提醒已关闭');
-                else alert('保存失败：' + (data.error || ''));
-            } catch (e) { alert('保存失败：' + e.message); }
+                else { sw.setAttribute('aria-checked', String(!on)); alert('保存失败：' + (data.error || '')); }
+            } catch (e) {
+                sw.setAttribute('aria-checked', String(!on));
+                alert('保存失败：' + e.message);
+            } finally {
+                delete sw.dataset.saving;
+            }
         }
 
         function verCmp(a, b) {
@@ -7987,7 +8293,7 @@ function createTactilePushButton(host, initialOptions = {}, binding = null) {
   }
   scene.append(style);
   function enhance(button) {
-    if (button.matches('.sf-toggle,.ng-ui') || (binding && button.closest('.topbar,.ds-dock,.mode-cards-card,.mode-card-menu,.watch-alert-panel,.watch-meter'))) return;
+    if (button.matches('.sf-toggle,.ng-ui,.set-no-tp') || (binding && button.closest('.topbar,.ds-dock,.mode-cards-card,.mode-card-menu,.watch-alert-panel,.watch-meter'))) return;
     if (button.childNodes.length !== 1 || !button.firstElementChild?.classList.contains('tp-label')) {
       const label = doc.createElement('span');
       label.className = 'tp-label';
@@ -8055,7 +8361,7 @@ function createTactilePushButton(host, initialOptions = {}, binding = null) {
 
 (() => {
   let buttons;
-  const mount = () => { buttons = createTactilePushButton(document.body, {}, { buttons: 'button:not(.sf-toggle)' }); };
+  const mount = () => { buttons = createTactilePushButton(document.body, {}, { buttons: 'button:not(.sf-toggle):not(.set-no-tp)' }); };
   mount();
   window.addEventListener('pagehide', () => buttons.destroy());
   window.addEventListener('pageshow', event => { if (event.persisted) mount(); });
