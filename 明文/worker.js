@@ -1596,6 +1596,7 @@ const CSS_COMMON = `
     /* ============ 弹窗（全息舱） ============ */
     .modal-mask{display:none;position:fixed;inset:0;z-index:1000;background:rgba(4,8,16,.6);overflow-y:auto;-webkit-overflow-scrolling:touch;padding:max(16px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom))}
     body.dark .modal-mask{background:rgba(3,6,12,.72)}
+    #updateModal, #updateResultModal{z-index:1200}
     .modal-box{max-width:680px;margin:max(24px, env(safe-area-inset-top)) auto;background:var(--card);border:1px solid var(--border);border-radius:22px;padding:24px;box-shadow:var(--shadow-lg);animation:dsModalIn .3s var(--ease)}
     body.dark .modal-box{background:linear-gradient(165deg, rgba(14,22,40,.97), rgba(8,13,24,.98));border-color:rgba(0,229,255,.14);box-shadow:var(--shadow-lg), 0 0 40px rgba(0,229,255,.06)}
     .modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;gap:10px}
