@@ -10638,11 +10638,25 @@ async function maybeSendTgGroupDaily(env) {
         const sentRow = await env.DB.prepare("SELECT value FROM app_config WHERE key = 'tg_group_daily_sent'").first();
         if (sentRow && sentRow.value === todayStr) return;
         // 已到点:按"日期"节流,同一天同一小时内只检查一次,避免高频请求重复生成日报
-        if (!(await claimThrottle(env, 'tg_group_daily_last_check_' + todayStr, 3600000))) return;
-        const text = await buildDailyReport(env);
-        if (!text) return;
-        const ok = await sendTgGroup(cfg, text);
-        if (ok) await env.DB.prepare('INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)').bind('tg_group_daily_sent', todayStr).run();
+        if (!(await claimThrottle(env, 'tg_group_daily_last_check_' + todayStr, 300000))) return;
+        let lastErr = '';
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt) await new Promise(r => setTimeout(r, attempt * 3000));
+          const text = await buildDailyReport(env);
+          if (!text) { lastErr = '日报生成为空'; continue; }
+          if (await sendTgGroup(cfg, text)) {
+            await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_sent', todayStr).run();
+            await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_error', '').run();
+            return;
+          }
+          lastErr = 'TG 发送失败';
+        }
+        // 失败后释放节流,让下一次请求/Cron 立即重试,不被 5 分钟窗口挡住
+        await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_error', todayStr + ' ' + lastErr).run();
+        await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_check_' + todayStr, '0').run();
+        
+        
+        
     } catch (e) { console.error('maybeSendTgGroupDaily:', e); }
 }
 
