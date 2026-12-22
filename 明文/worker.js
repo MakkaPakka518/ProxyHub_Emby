@@ -10585,7 +10585,7 @@ async function getTgGroupCfg(env) {
     } catch (e) {}
     return cfg;
 }
-async function sendTgGroup(cfg, text) {
+async function sendTgGroupDetailed(cfg, text) { try { if (!cfg.botToken || !cfg.chatId) return { ok: false, error: 'TG 配置不完整(botToken/chatId 为空)' }; const r = await fetch('https://api.telegram.org/bot' + String(cfg.botToken).trim() + '/sendMessage', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: String(cfg.chatId).trim(), text: text }) }); if (r.ok) return { ok: true, error: '' }; let desc = ''; try { const j = await r.json(); desc = (j && j.description) || ''; } catch (e) {} return { ok: false, error: 'TG HTTP ' + r.status + (desc ? ': ' + desc : '') }; } catch (e) { return { ok: false, error: 'TG 请求异常: ' + ((e && e.message) || e) }; } } async function sendTgGroup(cfg, text) {
     try {
         if (!cfg.botToken || !cfg.chatId) return false;
         const r = await fetch('https://api.telegram.org/bot' + String(cfg.botToken).trim() + '/sendMessage', {
@@ -10603,30 +10603,30 @@ async function buildDailyReport(env) {
         lines.push('📊 Emby 反代面板 · 节点热度日报');
         lines.push('📅 ' + todayStr + '（北京时间）');
         // ① 节点播放 TOP10(显示备注名,无备注回退前缀)
-        const rs = await env.DB.prepare("SELECT prefix, SUM(count) as c FROM request_stats WHERE date = ? GROUP BY prefix ORDER BY c DESC LIMIT 10").bind(todayStr).all();
-        const routes = await env.DB.prepare("SELECT prefix, remark FROM routes").all();
+        const [rs, routes, uaRaw, locRaw] = await env.DB.batch([env.DB.prepare("SELECT prefix, SUM(count) as c FROM request_stats WHERE date = ? GROUP BY prefix ORDER BY c DESC LIMIT 10").bind(todayStr), env.DB.prepare("SELECT prefix, remark FROM routes"), env.DB.prepare("SELECT ua, COUNT(*) as c FROM visitor_logs WHERE date(timestamp, '+8 hours') = ? GROUP BY ua ORDER BY c DESC LIMIT 50").bind(todayStr), env.DB.prepare("SELECT CASE WHEN country = 'CN' THEN (CASE WHEN region != '' THEN region ELSE '中国大陆' END) ELSE country END as loc, COUNT(*) as c FROM visitor_logs WHERE date(timestamp, '+8 hours') = ? AND (country != '' OR region != '') GROUP BY loc ORDER BY c DESC LIMIT 5").bind(todayStr)]);
+        /* routes 已合并到上方 batch */
         const rmap = {}; for (const r of (routes.results || [])) rmap[r.prefix] = (r.remark || '').trim() || r.prefix;
         lines.push('\n🔥 节点播放 TOP10（播放次数）');
         if (!rs.results.length) lines.push('暂无数据');
         else rs.results.forEach((r, i) => lines.push((i + 1) + '. ' + (rmap[r.prefix] || r.prefix) + ' — ' + r.c + ' 次'));
         // ② 播放器 TOP5
-        const uaRaw = await env.DB.prepare("SELECT ua, COUNT(*) as c FROM visitor_logs WHERE date(timestamp, '+8 hours') = ? GROUP BY ua ORDER BY c DESC LIMIT 50").bind(todayStr).all();
+        /* ua 已合并到上方 batch */
         const players = aggPlayerStats((uaRaw && uaRaw.results) || []).slice(0, 5);
         lines.push('\n📺 播放器 TOP5');
         if (!players.length) lines.push('暂无数据');
         else players.forEach((p, i) => lines.push((i + 1) + '. ' + p.name + ' — ' + p.count + ' 次'));
         // ③ 地区 TOP5(国内精确到省份,国外到国家)
-        const locRaw = await env.DB.prepare("SELECT CASE WHEN country = 'CN' THEN (CASE WHEN region != '' THEN region ELSE '中国大陆' END) ELSE country END as loc, COUNT(*) as c FROM visitor_logs WHERE date(timestamp, '+8 hours') = ? AND (country != '' OR region != '') GROUP BY loc ORDER BY c DESC LIMIT 5").bind(todayStr).all();
+        /* loc 已合并到上方 batch */
         lines.push('\n🌍 地区 TOP5');
         if (!locRaw.results.length) lines.push('暂无数据');
         else locRaw.results.forEach((r, i) => lines.push((i + 1) + '. ' + (r.loc || '未知') + ' — ' + r.c + ' 次'));
         return lines.join('\n');
     } catch (e) { console.error('buildDailyReport:', e); return ''; }
 }
-async function maybeSendTgGroupDaily(env) {
+async function maybeSendTgGroupDaily(env, opts) {
     try {
         if (!env.DB) return;
-        if (!memGate('tgdaily', 120000)) return;
+        if (!(opts && opts.force) && !memGate('tgdaily', 120000)) return;
         try { env = await resolveRuntimeEnv(env); } catch (e) {}
         const cfg = await getTgGroupCfg(env);
         if (!cfg.enabled || !cfg.botToken || !cfg.chatId) return;
@@ -10639,19 +10639,19 @@ async function maybeSendTgGroupDaily(env) {
         if (sentRow && sentRow.value === todayStr) return;
         // 已到点:按"日期"节流,同一天同一小时内只检查一次,避免高频请求重复生成日报
         if (!(await claimThrottle(env, 'tg_group_daily_last_check_' + todayStr, 300000))) return;
-        let lastErr = '';
+        let lastErr = ''; const text = await buildDailyReport(env); if (!text) { lastErr = '日报生成为空'; } else {
         for (let attempt = 0; attempt < 3; attempt++) {
           if (attempt) await new Promise(r => setTimeout(r, attempt * 3000));
-          const text = await buildDailyReport(env);
-          if (!text) { lastErr = '日报生成为空'; continue; }
-          if (await sendTgGroup(cfg, text)) {
-            await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_sent', todayStr).run();
-            await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_error', '').run();
+          /* 重试只重发已生成的 text,不重新生成 */
+          /* 已生成一次 */
+          const sent = await sendTgGroupDetailed(cfg, text); if (sent.ok) {
+            await env.DB.batch([env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_sent', todayStr), env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_error', '')]);
+            /* sent 与清 last_error 已合并 batch */
             return;
           }
-          lastErr = 'TG 发送失败';
+          lastErr = sent.error || 'TG 发送失败';
         }
-        // 失败后释放节流,让下一次请求/Cron 立即重试,不被 5 分钟窗口挡住
+        } delete memGateLast['tgdaily']; // 失败后释放节流,让下一次请求/Cron 立即重试,不被 5 分钟窗口挡住
         await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_error', todayStr + ' ' + lastErr).run();
         await env.DB.prepare("INSERT OR REPLACE INTO app_config (key, value) VALUES (?, ?)").bind('tg_group_daily_last_check_' + todayStr, '0').run();
         
@@ -11366,7 +11366,7 @@ const __NORMAL_WORKER = {
         }
         // v3.5.4:TG 群机器人日报:配置了 Cron 触发器时也按定时检查(未到点不触发)
         if (env.DB) {
-            ctx.waitUntil(maybeSendTgGroupDaily(env));
+            /* 日报已串行优先执行,此处不再并发 */
         }
         // 定时把全部节点路由预热到当前机房的 Cache API:冷 isolate 首包不再等 D1。
         if (env.DB) {
@@ -11384,9 +11384,9 @@ const __NORMAL_WORKER = {
             && !request.headers.has('Range')
             && !/\.(?:m3u8|ts|m4s|mp4|mkv|avi|webm|jpe?g|png|webp|gif|svg|ico|css|js|woff2?)$/i.test(url.pathname)
             && !/\/(?:Images|Videos|Audio|Subtitles|stream|download)(?:\/|$)/i.test(url.pathname)) {
-            ctx.waitUntil(maybeScanOverdue(env));
-            ctx.waitUntil(maybeCheckUpdate(env));
-            ctx.waitUntil(maybeSendTgGroupDaily(env));
+            ctx.waitUntil((async () => { try { await maybeSendTgGroupDaily(env); } catch (e) {} try { await maybeScanOverdue(env); } catch (e) {}
+            try { await maybeCheckUpdate(env); } catch (e) {} })());
+            /* 日报已串行优先执行,此处不再并发 */
         }
 
         // ==========================================
@@ -23922,7 +23922,7 @@ export default {
   },
   async scheduled(event, env, ctx) {
     try {
-      await __TGM.tgWorker.scheduled(event, await __TGM.tgEnv(env), ctx);
+      try { await maybeSendTgGroupDaily(env, { force: true }); } catch (e) { console.error('[tg daily]', e); } await __TGM.tgWorker.scheduled(event, await __TGM.tgEnv(env), ctx);
     } catch (e) {
       console.error('[tg scheduled]', e);
     }
